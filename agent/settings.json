@@ -1,7 +1,7 @@
 {
-  "lastChangelogVersion": "1.5.2",
-  "defaultProvider": "openai",
-  "defaultModel": "gpt-6.1-sol",
+  "lastChangelogVersion": "1.6.1",
+  "defaultProvider": "lmstudio",
+  "defaultModel": "thinkingmachines/inkling-2-mini",
   "packages": [
     "npm:pi-web-access",
     "npm:pi-advisor-flow",

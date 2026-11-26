@@ -1,5 +1,5 @@
 {
-  "executor": "opencode-go/deepseek-v4.1-flash",
+  "executor": "lmstudio/thinkingmachines/inkling-2-mini",
   "advisor": "openai/gpt-6-astra",
   "advisorPlanGate": false,
   "advisorCompletionGate": false,
