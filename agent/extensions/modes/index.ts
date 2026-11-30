@@ -10,8 +10,9 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { isReadOnlyCommand, READ_ONLY_HINT } from "../lib/read-only.ts";
-import { TokenSpeed } from "../lib/token-speed.ts";
+import { formatAverage, SpeedAverage, TokenSpeed } from "../lib/token-speed.ts";
 
 type Mode = "discuss" | "plan" | "execute";
 
@@ -32,17 +33,27 @@ const SCOPE_RULES = `- Do exactly what the user asked, at the size they asked fo
 // Implementation plans always go through the mission/goal planner, whether or not the user typed /plan.
 const PLANNING_RULE = `- When the user asks for an implementation plan ("make the plan", "write the steps"), follow the mission/goal workflow in ~/.pi/agent/prompts/plan.md instead of writing a full plan inline: propose a mission slug and its ordered goal list (one line per goal), get it confirmed, then interview the user on the first unplanned goal only with the grill-me skill, asking every question through the question tool (select list, recommended option first), then dispatch the planner as that file describes. Never write detailed steps for more than one goal at a time.`;
 
+// Small models anchor on their own earlier "I'm in plan mode" turns; state which signal wins.
+const CURRENT_MODE_RULE = `- The mode can change during the conversation. The newest mode signal wins: a "Mode changed" note, a switch_mode result, or this section. Ignore older statements about the mode, including your own earlier messages.`;
+
+// Escalation goes through switch_mode (user confirms) so a chosen option is acted on, not bounced back.
+const SWITCH_RULE = `- When the user asks for changes or commands, or picks an option that writes files or runs commands (other than plan files, which the planner writes), call switch_mode with mode "execute" and a one-line reason. The user confirms in a dialog. If they accept, continue the task in the same reply; if they decline, stay within this mode. Do not ask them to type /mode.`;
+
 const DISCUSS_MODE_INSTRUCTIONS = `${CONTEXT_TAG.discuss}
 You are in DISCUSS mode: read the working tree and reason about it; you cannot run commands or change files.
 - Ground claims about this repo in files you read and cite path:line.
-- When the user wants changes or command execution, tell them to switch with /mode plan or /mode execute.
+${SWITCH_RULE}
+${CURRENT_MODE_RULE}
 ${SCOPE_RULES}`;
 
 const PLAN_MODE_INSTRUCTIONS = `${CONTEXT_TAG.plan}
 You are in PLAN mode: read-only (edit/write disabled; bash limited to read-only commands; executor subagent blocked).
 - Answer questions and analysis inline in the chat. A request to build something that takes more than one step is a request for an implementation plan.
 ${PLANNING_RULE}
-- Never say you will start work this mode cannot do. When the user wants changes made, tell them to switch with /mode execute and stop.
+- Never say you will start work this mode cannot do.
+- You have no write tool here, and do not need one for plans: mission.md and goal files are written only by the "planner" subagent, which this mode allows. Dispatch it (Kind: draft, then Kind: finalize, as prompts/plan.md says). Never paste a goal file into chat for the user to save, and never switch mode to write one.
+${SWITCH_RULE}
+${CURRENT_MODE_RULE}
 ${SCOPE_RULES}`;
 
 const EXECUTE_MODE_INSTRUCTIONS = `${CONTEXT_TAG.execute}
@@ -50,7 +61,16 @@ You are in EXECUTE mode: full tool access.
 - Do the work directly with read/edit/write/bash, then run the relevant build or tests and report the results.
 - Use subagents, harness_check contracts, plan files, and the advisor only when the user invokes /implement, /build-and-review, or /plan, or asks for them explicitly.
 ${PLANNING_RULE}
+${CURRENT_MODE_RULE}
 ${SCOPE_RULES}`;
+
+const INSTRUCTIONS: Record<Mode, string> = { discuss: DISCUSS_MODE_INSTRUCTIONS, plan: PLAN_MODE_INSTRUCTIONS, execute: EXECUTE_MODE_INSTRUCTIONS };
+const CAPABILITIES: Record<Mode, string> = {
+	discuss: "read-only repo access; no bash, no edits",
+	plan: "read-only; bash limited to read-only commands; no edit/write",
+	execute: "full access: edit, write and any bash command are available",
+};
+const changeNote = (from: Mode, to: Mode) => `Mode changed: ${from.toUpperCase()} -> ${to.toUpperCase()}. You now have ${CAPABILITIES[to]}. This replaces anything earlier in the conversation about the mode.`;
 
 // ---------------------------------------------------------------------------
 // mode state
@@ -60,7 +80,9 @@ let mode: Mode = DEFAULT_MODE;
 let saved: string[] | undefined; // full active set captured when restricting
 
 // Read-only tools stay available in DISCUSS: inspect the working tree, never run or change it.
-const READ_ONLY_TOOLS = new Set(["question", "review_diff", "read", "grep", "find", "ls", "subagent", "ask_advisor", "web_search", "fetch_content", "get_search_content", "lens_diagnostics", "symbol_search", "ast_grep_search", "ast_grep_outline", "module_report", "read_symbol", "read_enclosing", "project_report", "effective_config", "lsp_navigation"]);
+const READ_ONLY_TOOLS = new Set(["switch_mode", "question", "review_diff", "read", "grep", "find", "ls", "subagent", "ask_advisor", "web_search", "fetch_content", "get_search_content", "lens_diagnostics", "symbol_search", "ast_grep_search", "ast_grep_outline", "module_report", "read_symbol", "read_enclosing", "project_report", "effective_config", "lsp_navigation"]);
+// Pi's default active tools; EXECUTE always includes them (setActiveTools ignores unregistered names).
+const EXECUTE_CORE_TOOLS = ["read", "bash", "edit", "write"];
 const READ_ONLY_LSP_OPERATIONS = new Set(["definition", "typeDefinition", "declaration", "references", "hover", "signatureHelp", "documentSymbol", "findSymbol", "workspaceSymbol", "implementation", "prepareCallHierarchy", "incomingCalls", "outgoingCalls", "workspaceDiagnostics", "capabilities"]);
 
 export default function (pi: ExtensionAPI) {
@@ -73,7 +95,9 @@ export default function (pi: ExtensionAPI) {
 
 	const apply = (active: string[]): void => {
 		if (mode === "execute") {
-			pi.setActiveTools(saved ?? active);
+			// A resumed session restores the restricted set it was saved with, so the
+			// captured baseline can lack Pi's default tools; always grant them here.
+			pi.setActiveTools([...new Set([...(saved ?? active), ...EXECUTE_CORE_TOOLS])]);
 			saved = undefined;
 			return;
 		}
@@ -86,35 +110,46 @@ export default function (pi: ExtensionAPI) {
 		const color = mode === "discuss" ? "accent" : mode === "plan" ? "warning" : "success";
 		ctx.ui.setStatus("harness-mode", ctx.ui.theme.fg(color, `MODE: ${mode.toUpperCase()}`) + ctx.ui.theme.fg("dim", " · Tab"));
 	};
+	// Averages over finished requests, so the footer never blanks between the many short
+	// requests of an agent run. The run average restarts at the first finished request of
+	// a new run (not at agent_start), so the previous run stays visible until then.
 	const speed = new TokenSpeed();
-	const updateSpeed = (ctx: ExtensionContext, streaming = false) => {
+	const runAvg = new SpeedAverage();
+	const sessionAvg = new SpeedAverage();
+	let newRun = false;
+	const updateSpeed = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
-		const ttft = speed.ttft === undefined ? streaming ? "TTFT …" : undefined : `TTFT ${speed.ttft.toFixed(1)}s`;
-		const rate = speed.rate === undefined ? streaming && speed.ttft !== undefined ? "streaming…" : "— tok/s" : `${speed.rate.toFixed(1)} tok/s`;
-		ctx.ui.setStatus("harness-speed", ctx.ui.theme.fg("dim", `Speed: ${ttft ? `${ttft} · ` : ""}${rate}`));
+		const run = formatAverage(runAvg), session = formatAverage(sessionAvg);
+		// Until a second run starts, session and run cover the same requests: show one figure.
+		const text = !run ? "— tok/s" : sessionAvg.requests > runAvg.requests ? `run ${run} (${runAvg.requests} req) │ session ${session}` : `${run} (${runAvg.requests} req)`;
+		ctx.ui.setStatus("harness-speed", ctx.ui.theme.fg("dim", `Speed: ${text}`));
 	};
 	pi.on("session_start", async (_event, ctx) => {
 		apply(pi.getActiveTools());
 		updateStatus(ctx);
 		speed.reset();
+		runAvg.reset();
+		sessionAvg.reset();
 		updateSpeed(ctx);
 	});
+	pi.on("agent_start", async () => { newRun = true; });
 	// The clock starts when the request is sent: message_start only fires once
 	// response headers arrive, which can precede prompt processing.
-	pi.on("before_provider_request", async (_event, ctx) => {
+	pi.on("before_provider_request", async () => {
 		speed.start();
-		updateSpeed(ctx, true);
 		return undefined;
 	});
-	pi.on("message_update", async (event, ctx) => {
+	pi.on("message_update", async (event) => {
 		if (event.message.role !== "assistant") return;
 		if (event.assistantMessageEvent?.type?.endsWith("_delta")) speed.firstToken();
-		speed.update(event.message.usage?.output);
-		updateSpeed(ctx, true);
 	});
 	pi.on("message_end", async (event, ctx) => {
 		if (event.message.role !== "assistant") return;
-		speed.update(event.message.usage?.output);
+		const sample = speed.complete(event.message.usage?.output);
+		if (!sample) return;
+		if (newRun) { runAvg.reset(); newRun = false; }
+		runAvg.add(sample);
+		sessionAvg.add(sample);
 		updateSpeed(ctx);
 	});
 
@@ -130,6 +165,11 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.notify(`${CONTEXT_TAG[next]} active. ${next === "discuss" ? "Read-only repo access; no bash, no edits." : next === "plan" ? "Read-only; scout/planner only." : "Full access; direct edits."}`, "info");
 	};
 
+	// Mode the model was last told about, and the live options of the current run. Pi rebuilds the
+	// system prompt between turns from these options, so a mid-run switch updates harness_mode too.
+	let announced: Mode | undefined;
+	let runOptions: { sections?: Record<string, string> } | undefined;
+
 	// Re-assert activation on every run so ordering vs other extensions can't drift.
 	// Mode instructions are a system-prompt section: it stays byte-identical while the
 	// mode is unchanged, so the provider prompt cache survives across turns.
@@ -137,8 +177,39 @@ export default function (pi: ExtensionAPI) {
 		apply(pi.getActiveTools());
 		updateStatus(ctx);
 		const options = event?.systemPromptOptions;
-		if (options) options.sections = { ...options.sections, harness_mode: mode === "discuss" ? DISCUSS_MODE_INSTRUCTIONS : mode === "plan" ? PLAN_MODE_INSTRUCTIONS : EXECUTE_MODE_INSTRUCTIONS };
+		if (options) options.sections = { ...options.sections, harness_mode: INSTRUCTIONS[mode] };
+		runOptions = options;
+		// One note per change (never per turn), appended after history: the prompt cache survives.
+		const from = announced;
+		announced = mode;
+		if (from && from !== mode) return { message: { customType: "harness-mode-change", content: changeNote(from, mode), display: false } };
 		return undefined;
+	});
+
+	pi.registerTool({
+		name: "switch_mode",
+		label: "Switch mode",
+		description: "Ask the user to switch the harness mode (discuss | plan | execute). Use it when the user wants files changed or commands run and the current mode cannot do it. Switching to execute opens a confirm dialog; on acceptance the new tools are available on your next step, so continue the task.",
+		parameters: Type.Object({
+			mode: Type.Union([Type.Literal("discuss"), Type.Literal("plan"), Type.Literal("execute")]),
+			reason: Type.String({ description: "One line: what you will do in the new mode" }),
+		}),
+		executionMode: "sequential",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: { from: mode, to: params.mode } });
+			const next = params.mode as Mode;
+			if (next === mode) return text(`Already in ${mode.toUpperCase()} mode: ${CAPABILITIES[mode]}.`);
+			if (next === "execute") {
+				if (!ctx.hasUI) return text("No interactive UI to confirm. Ask the user to run /mode execute, then stop.");
+				const ok = await ctx.ui.confirm("Switch to EXECUTE mode?", params.reason);
+				if (!ok) return text(`User declined. Stay in ${mode.toUpperCase()} mode (${CAPABILITIES[mode]}) and ask how they want to proceed.`);
+			}
+			const from = mode;
+			setMode(next, ctx);
+			announced = next;
+			if (runOptions) runOptions.sections = { ...runOptions.sections, harness_mode: INSTRUCTIONS[next] };
+			return text(`${changeNote(from, next)} Continue the task now.`);
+		},
 	});
 
 	// Defense-in-depth: gate tools that survived the activation race.

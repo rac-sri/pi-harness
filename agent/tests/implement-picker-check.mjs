@@ -49,6 +49,19 @@ try {
 	check((await run("/implement", null)).action === "handled", "cancelling the picker sends nothing");
 	const typed = await run("/implement", { indices: [], other: true }, "add a status route");
 	check(typed.text === "/implement add a status route", "type-your-own becomes a normal implement request");
+	{
+		// Real layout from a mission written by hand: extra "Parity" column, no file column, free-text
+		// statuses, created/updated instead of date. Its goals must still be found and pickable.
+		const dir = path.join(fixture, "plans/nightshade/coordinator-parity"); fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "mission.md"), `---\nmission: coordinator-parity\nrepo: ${repo}\ncreated: 2026-11-27\nupdated: 2026-11-30\n---\n# Mission\n\n| NN | Goal | Parity | Status |\n| --- | --- | --- | --- |\n| 01 | Admin auth | 13 | code-complete — T1–T5 written, 9/9 pass |\n| 03 | Manual recovery | 18 | executing |\n| 04 | Maintenance banner | 10 | pending |\n| 05 | Live updates | 11 | pending |\n| 06 | History | 3 | pending |\n`);
+		fs.writeFileSync(path.join(dir, "03-manual-recovery.md"), "# goal");
+		const parity = picker.readMission(dir);
+		check(parity.date === "2026-11-30" && parity.goals.map(g => `${g.number}:${g.name}:${g.status}`).join() === "01:Admin auth:code-complete,03:Manual recovery:executing,04:Maintenance banner:pending,05:Live updates:pending,06:History:pending", "columns are found by header, free-text statuses reduce to their keyword, updated is the date");
+		check(parity.goals[1].file === path.join(dir, "03-manual-recovery.md") && parity.goals[2].file === undefined, "without a file column the goal file is found by its NN- prefix");
+		const all = picker.pickerGoals(picker.findMissions(path.join(fixture, "plans/{project}"), cwd));
+		check(all.map(g => `${g.mission}/${g.number}`).join() === "coordinator-parity/03,fees/02,hyperliquid-reshield/01,coordinator-parity/04", "every mission gets its next goal before any mission's backlog");
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 	fs.writeFileSync(path.join(fixture, "agent/agents/planner.json"), JSON.stringify({ directory: path.join(fixture, "empty/{project}") }));
 	check((await run("/implement", null)).action === "handled" && notified.includes("No missions"), "no missions explains what to do instead of sending an empty request");
 	console.log(`Passed ${checks} implement picker checks.`);

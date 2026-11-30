@@ -1,8 +1,9 @@
 {
-  "executor": "lmstudio/thinkingmachines/inkling-2-mini",
-  "advisor": "openai/gpt-6-astra",
+  "executor": "opencode-go/deepseek-v4.1-flash",
+  "advisor": "opencode-go/deepseek-v4-pro",
   "advisorPlanGate": false,
   "advisorCompletionGate": false,
   "advisorFailureGate": true,
-  "advisorMaxCallsPerSession": 4
+  "advisorMaxCallsPerSession": 4,
+  "gateFailureMode": "block-tool"
 }

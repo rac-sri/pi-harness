@@ -51,3 +51,45 @@ export function stuckReminder(toolName: string, verdict: StreakVerdict): string 
 	const failed = verdict.failing ? `, the last ${verdict.failing} failed` : "";
 	return `\n\n[harness] This is the same ${toolName} call, with the same arguments, ${verdict.count} times in a row${failed}. Repeating it will not change the result. Change approach: re-read the relevant code, question the assumption behind this call, or stop and report what is blocking you. ${STOP_AFTER_FAILURES} identical failing calls end the run.`;
 }
+
+/**
+ * No-progress detection: calls whose arguments differ but whose output ends the same way.
+ * Identical-call streaks miss a model that reruns a failing command with a different
+ * filter, test name or `tail -N` each time; the result tail stays identical (and a pipe
+ * can mask the exit code). Keyed on the last two non-empty output lines with numbers
+ * collapsed, and only for outputs that look like a failure, so repeated green runs pass.
+ */
+export const SAME_RESULT_WINDOW = 8;
+export const SAME_RESULT_REMIND = 4;
+const FAILURE_WORDS = /fail|error|denied|panic|not permitted|exception|refused|not found/i;
+
+export function resultKey(toolName: string, content: readonly { type: string; text?: string }[] | undefined): string | undefined {
+	const text = (content ?? []).map(part => part.type === "text" ? part.text ?? "" : "").join("\n");
+	const tail = text.split("\n").map(line => line.trim()).filter(Boolean).slice(-2).join("\n");
+	if (!tail || !FAILURE_WORDS.test(tail)) return undefined;
+	return `${toolName}\0${tail.replace(/\d+(\.\d+)?/g, "N").replace(/\s+/g, " ")}`;
+}
+
+export function createNoProgressTracker() {
+	const window: (string | undefined)[] = [];
+	const reminded = new Set<string>();
+	return {
+		/** Times this result appears in the recent window, and whether to remind now (once per result).
+		 * `repeat` marks a call identical to the previous one: it counts, but the identical-call streak owns its reminder. */
+		record(toolName: string, content: readonly { type: string; text?: string }[] | undefined, repeat = false): { count: number; remind: boolean; tail?: string } {
+			const key = resultKey(toolName, content);
+			window.push(key);
+			if (window.length > SAME_RESULT_WINDOW) window.shift();
+			for (const k of reminded) if (!window.includes(k)) reminded.delete(k);
+			if (!key) return { count: 0, remind: false };
+			const count = window.filter(k => k === key).length;
+			const remind = !repeat && count >= SAME_RESULT_REMIND && !reminded.has(key);
+			if (remind) reminded.add(key);
+			return { count, remind, tail: key.split("\0")[1] };
+		},
+	};
+}
+
+export function noProgressReminder(toolName: string, count: number, tail: string): string {
+	return `\n\n[harness] ${count} of the last ${SAME_RESULT_WINDOW} calls ended with the same failure, even though the ${toolName} commands differed: "${tail.slice(0, 160)}". Changing filters, test names or output trimming is not changing the outcome. Stop rerunning: read the full error once and fix its cause, or tell the user what is blocking you.`;
+}

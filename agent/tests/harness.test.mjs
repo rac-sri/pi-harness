@@ -100,7 +100,7 @@ if (process.argv.includes("--mode")) {
 	const hooks = new Map(); const commands = new Map();
 	let active = ["read", "grep", "find", "ls", "write", "edit", "bash", "subagent", "web_search"];
 	const modes = await jiti.import(path.join(root, "extensions/modes/index.ts"));
-	modes.default({ on: (n, fn) => hooks.set(n, fn), registerCommand: (n, def) => commands.set(n, def), registerShortcut() {}, getActiveTools: () => active, setActiveTools: names => { active = names; } });
+	modes.default({ on: (n, fn) => hooks.set(n, fn), registerCommand: (n, def) => commands.set(n, def), registerShortcut() {}, registerTool() {}, getActiveTools: () => active, setActiveTools: names => { active = names; } });
 	const { CombinedAutocompleteProvider, SelectList } = await import(path.join(modules, "@earendil-works/pi-tui/dist/index.js"));
 	const completion = commands.get("mode").getArgumentCompletions;
 	assert.deepEqual(completion(""), ["discuss", "plan", "execute"].map(value => ({ value, label: value }))); checks++;

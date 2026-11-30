@@ -367,7 +367,7 @@ Run from `~/.pi` in a normal shell. Inside Pi's sandboxed shell, the full harnes
 for t in harness.test modes-check verification-check subagent-progress-check hashline-check implement-picker-check \
          subagent-viewer-check diff-viewer-check edit-mismatch-check worktree-sandbox-check \
          debugger-check edit-approval-check advisor-config-check advisor-patch-guard \
-         advisor-session-header stuck-check syntax-check guard-check mine-sessions-check domain-eval typecheck; do
+         advisor-session-header stuck-check syntax-check bash-syntax-check guard-check mine-sessions-check domain-eval typecheck; do
   node agent/tests/$t.mjs || echo "FAILED: $t"
 done
 ```
@@ -379,7 +379,7 @@ done
 | `verification-check.mjs` | Evidence freshness, failure evidence, evidence reuse on unchanged files, scoped checkpoint commits, writer lock, role/model runtime limits, concise result rendering |
 | `subagent-progress-check.mjs` | Live streaming and rendering, tok/s, deadlines, token/turn budgets, completion rejection, a stuck child ended as `STUCK`, dispatch metrics and stop classification |
 | `hashline-check.mjs` | Tagged read/edit: stale and ambiguous edits rejected, shift recovery, served-line checks, line endings, tool wrapper on real files, syntax notes on broken edits and writes |
-| `implement-picker-check.mjs` | Goal discovery by repo path across projects, next-goal ordering, input rewrite, pass-through of normal requests |
+| `implement-picker-check.mjs` | Goal discovery by repo path across projects, next-goal ordering with one slot per mission first, header-based columns and free-text statuses, input rewrite, pass-through of normal requests |
 | `subagent-viewer-check.mjs` | Transcript contents (tool output included), live runs, list/transcript navigation and height limits |
 | `diff-viewer-check.mjs` | Worktree diffs with untracked files only under given paths, secret files excluded, line ranges, viewer navigation |
 | `worktree-sandbox-check.mjs` | A sandboxed executor can commit from a git worktree; the main repo's config and hooks stay protected; the commit cherry-picks back |
@@ -387,8 +387,9 @@ done
 | `edit-approval-check.mjs` | Default prompts, denial/cancellation, session opt-out/reset, and executor approval before writing |
 | `debugger-check.mjs` | `debug` input validation: workspace-only binaries, no newline injection, valid breakpoints |
 | `advisor-*.mjs` | Advisor config validation and the session-id patch |
-| `stuck-check.mjs` | Identical-call streaks: argument order ignored, one reminder at 5, stop at 8 failures, resets on success or a different call |
+| `stuck-check.mjs` | Identical-call streaks: argument order ignored, one reminder at 5, stop at 8 failures, resets on success or a different call; same-failure note when differing calls keep ending the same way; sandbox-denial note |
 | `syntax-check.mjs` | Post-edit parse checks per language: errors cite path and line, valid strip-unsupported TS and `mod` declarations pass, long output clipped |
+| `bash-syntax-check.mjs` | Files a bash command changed (tracked or new) are parse-checked; earlier changes, valid edits, other extensions and non-git directories add nothing |
 | `guard-check.mjs` | URL guard: credential formats found (encoded too), ordinary URLs allowed, search queries ignored; session replay reports only changed verdicts |
 | `mine-sessions-check.mjs` | Repair episodes need an edit between failure and success; guard blocks ignored; home directory, emails and credentials redacted |
 | `typecheck.mjs` | Strict TypeScript over all extensions. Prints `SKIPPED` if `tsc` isn't installed. |

@@ -9,6 +9,7 @@ import { createReadToolDefinition, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, generat
 import { canonicalPath } from "../creds-guard.ts";
 import { applyEdits, createHashlineStore, type HashlineEdit, renderRead } from "../lib/hashline.ts";
 import { syntaxErrors, syntaxNote } from "../lib/syntax-check.ts";
+import { registerBashSyntax } from "../lib/bash-syntax.ts";
 
 const IMAGE = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
 
@@ -33,6 +34,8 @@ async function readText(file: string, display: string): Promise<string> {
 export default function hashline(pi: ExtensionAPI) {
 	const store = createHashlineStore();
 	const nativeRead = createReadToolDefinition(process.cwd());
+	// Edits made through bash (sed, heredocs) get the same check.
+	registerBashSyntax(pi);
 
 	// Full-file writes get the same syntax check as hashline_edit.
 	pi.on("tool_result", async (event, ctx) => {

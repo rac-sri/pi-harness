@@ -1,7 +1,7 @@
 {
   "providers": {
     "lmstudio": {
-      "baseUrl": "http://192.168.1.15:1234/v1",
+      "baseUrl": "http://192.168.1.5:1234/v1",
       "api": "openai-completions",
       "apiKey": "lmstudio",
       "models": [
@@ -9,19 +9,68 @@
           "id": "qwen3.8-27b-splash",
           "name": "Qwen3.8 27B (LM Studio)",
           "reasoning": true,
-          "input": ["text"],
+          "input": [
+            "text"
+          ],
           "contextWindow": 262144,
           "maxTokens": 16384,
-          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        },
+        {
+          "id": "inkling-2-mini-pi-adapted-mlx-4",
+          "name": "Inkling 2 Mini pi-adapted MLX 4-bit (LM Studio)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        },
+        {
+          "id": "inkling-2-mini-pi-adapted",
+          "name": "Inkling 2 Mini pi-adapted (LM Studio)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
         },
         {
           "id": "thinkingmachines/inkling-2-mini",
           "name": "Inkling 2 Mini (LM Studio)",
           "reasoning": true,
-          "input": ["text", "image"],
-          "contextWindow": 256000,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 131072,
           "maxTokens": 16384,
-          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
         }
       ]
     }

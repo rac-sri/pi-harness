@@ -1,7 +1,22 @@
 {
   "lastChangelogVersion": "1.6.1",
+  "compaction": {
+    "reserveTokens": 40000,
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      "lmstudio/thinkingmachines/inkling-2-mini": {
+        "reserveTokens": 35072
+      },
+      "lmstudio/inkling-2-mini-pi-adapted": {
+        "reserveTokens": 35072
+      },
+      "lmstudio/inkling-2-mini-pi-adapted-mlx-4": {
+        "reserveTokens": 35072
+      }
+    }
+  },
   "defaultProvider": "lmstudio",
-  "defaultModel": "thinkingmachines/inkling-2-mini",
+  "defaultModel": "inkling-2-mini-pi-adapted-mlx-4",
   "packages": [
     "npm:pi-web-access",
     "npm:pi-advisor-flow",
@@ -16,5 +31,8 @@
     "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.36.0",
     "{\"source\":\"npm:pi-advisor-flow\",\"scope\":\"user\"}": "0.11.1",
     "{\"source\":\"npm:pi-lens\",\"scope\":\"user\"}": "4.3.0"
+  },
+  "retry": {
+    "maxRetries": 6
   }
 }

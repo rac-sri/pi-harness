@@ -245,6 +245,15 @@ function createSandboxedBashOps(): BashOperations {
 	};
 }
 
+const DENIAL = /Operation not permitted|PermissionDenied|\bEPERM\b/;
+
+/** A note for bash output that looks like a Seatbelt denial, or undefined. */
+export function sandboxDenialNote(content: readonly { type: string; text?: string }[]): string | undefined {
+	const text = content.map(part => part.type === "text" ? part.text ?? "" : "").join("\n");
+	if (!DENIAL.test(text)) return undefined;
+	return "\n\n[harness] \"Operation not permitted\" / PermissionDenied here almost always means the OS sandbox denied the operation: a path outside allowWrite or in denyRead, a socket bind, or network beyond the domain allowlist. Rerunning, filtering or narrowing the command will not change it. Do not retry; tell the user which operation was denied.";
+}
+
 export default function (pi: ExtensionAPI) {
 	pi.registerFlag("no-sandbox", {
 		description: "Disable OS-level sandboxing for bash commands",
@@ -290,6 +299,13 @@ export default function (pi: ExtensionAPI) {
 			});
 			return sandboxedBash.execute(id, params, signal, onUpdate);
 		},
+	});
+
+	// Small models rerun a sandbox denial with small variations for dozens of calls; name it on the first one.
+	pi.on("tool_result", async (event) => {
+		if (event.toolName !== "bash" || !sandboxEnabled || !sandboxInitialized) return;
+		const note = sandboxDenialNote(event.content);
+		if (note) return { content: [...event.content, { type: "text", text: note }] };
 	});
 
 	pi.on("user_bash", () => {

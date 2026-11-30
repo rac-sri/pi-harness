@@ -67,6 +67,11 @@ if (process.argv.includes("--mode")) {
     }
     const rejectedFetch = { ...failedResult, errorMessage: "Executor completion rejected: missing evidence.", messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Public-document fetch returned HTTP 403" }] }] };
     assert.doesNotMatch(subagent.getResultOutput(rejectedFetch), /PROVIDER UNAVAILABLE/); checks++;
+    // Single and chain results are capped like parallel ones, on UTF-8 bytes, so a long report can't flood the main context.
+    assert.equal(subagent.truncateOutput("short"), "short"); checks++;
+    const capped = subagent.truncateOutput("é".repeat(40 * 1024));
+    assert.match(capped, /\[Output truncated: 30720 bytes omitted\. Full output preserved in tool details\.\]$/); checks++;
+    assert.ok(Buffer.byteLength(capped.split("\n\n[Output truncated")[0], "utf8") <= 50 * 1024); checks++;
     config({ updateIntervalMs: 1 });
     const updates = [];
     const result = await subagent.runSingleAgent(fixture, {}, [agent], "test", "STREAM", undefined, undefined, undefined, partial => {

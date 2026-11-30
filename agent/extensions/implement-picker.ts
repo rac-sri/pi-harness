@@ -23,20 +23,44 @@ function subdirectories(dir: string): string[] {
 	catch { return []; }
 }
 
-/** Parse a mission index: frontmatter plus the `| NN | goal | status | file |` table. */
+/** Columns of a goal table, found by header name; the default is `| NN | goal | status | file |`. */
+type Columns = { name: number; status: number; file?: number };
+const DEFAULT_COLUMNS: Columns = { name: 1, status: 2, file: 3 };
+function headerColumns(cells: string[]): Columns | undefined {
+	const find = (re: RegExp) => { const i = cells.findIndex(cell => re.test(cell)); return i >= 0 ? i : undefined; };
+	const status = find(/^status$/i), name = find(/^(goal|name|title)$/i);
+	if (status === undefined || name === undefined) return undefined;
+	return { name, status, file: find(/^(file|goal file|path)$/i) };
+}
+
+/** Status keyword: "code-complete — T1–T5 written" -> "code-complete". */
+const statusWord = (cell: string) => /^[a-z][a-z-]*/i.exec(cell.trim())?.[0].toLowerCase() ?? "";
+
+/**
+ * Parse a mission index: frontmatter plus its goals table. Columns are located by the header
+ * row (missions add columns such as "Parity"); without a file column, the goal file is the
+ * `NN-*.md` in the mission folder, if one exists.
+ */
 export function readMission(dir: string): Mission | undefined {
 	let text: string;
 	try { text = fs.readFileSync(path.join(dir, "mission.md"), "utf8"); } catch { return undefined; }
 	const front = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? "";
 	const field = (key: string) => new RegExp(`^${key}:\\s*(.+)$`, "m").exec(front)?.[1].trim();
 	const slug = field("mission") ?? path.basename(dir);
+	let entries: string[] = [];
+	try { entries = fs.readdirSync(dir); } catch {}
+	const fileFor = (number: string) => entries.find(entry => entry.startsWith(`${number}-`) && entry.endsWith(".md"));
 	const goals: Goal[] = [];
+	let columns = DEFAULT_COLUMNS;
 	for (const line of text.split("\n")) {
 		const cells = line.split("|").slice(1, -1).map(cell => cell.trim());
-		if (cells.length < 4 || !/^\d+$/.test(cells[0])) continue;
-		goals.push({ mission: slug, number: cells[0], name: cells[1], status: cells[2], file: cells[3] && cells[3] !== "-" ? path.join(dir, cells[3]) : undefined });
+		if (cells.length < 3) continue;
+		if (!/^\d+$/.test(cells[0])) { columns = headerColumns(cells) ?? columns; continue; }
+		const listed = columns.file !== undefined ? cells[columns.file] : undefined;
+		const file = listed && listed !== "-" ? listed : fileFor(cells[0]);
+		goals.push({ mission: slug, number: cells[0], name: cells[columns.name] ?? "", status: statusWord(cells[columns.status] ?? ""), file: file ? path.join(dir, file) : undefined });
 	}
-	return { slug, repo: field("repo"), date: field("date"), goals };
+	return { slug, repo: field("repo"), date: field("updated") ?? field("date") ?? field("created"), goals };
 }
 
 const inside = (child: string, parent: string) => { const rel = path.relative(parent, child); return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)); };
@@ -51,12 +75,19 @@ export function findMissions(planRoot: string, cwd: string): Mission[] {
 
 const runnable = (goal: Goal) => !!goal.file && RUNNABLE.includes(goal.status);
 
-/** Picker order: executing, then planned, then unplanned goals; newest mission first, then goal order. */
+/**
+ * Picker order: each mission's next goal first, so no mission is crowded out by another's
+ * long backlog; then the remaining goals. Within each group: executing, then planned, then
+ * unplanned; newest mission first (updated, date or created); then goal order.
+ */
 export function pickerGoals(missions: Mission[]): Goal[] {
 	const byDate = [...missions].sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
 	const rank = (goal: Goal) => runnable(goal) ? RUNNABLE.indexOf(goal.status) : RUNNABLE.length;
-	const goals = byDate.flatMap(mission => mission.goals.filter(goal => runnable(goal) || UNPLANNED.includes(goal.status)));
-	return goals.sort((a, b) => rank(a) - rank(b)).slice(0, MAX_OPTIONS);
+	const order = (goals: Goal[]) => goals.sort((a, b) => rank(a) - rank(b));
+	const open = byDate.map(mission => order(mission.goals.filter(goal => runnable(goal) || UNPLANNED.includes(goal.status))));
+	const firsts = order(open.flatMap(goals => goals.slice(0, 1)));
+	const rest = order(open.flatMap(goals => goals.slice(1)));
+	return [...firsts, ...rest].slice(0, MAX_OPTIONS);
 }
 
 export default function (pi: ExtensionAPI) {

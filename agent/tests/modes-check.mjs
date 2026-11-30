@@ -4,11 +4,11 @@ import path from "node:path";
 
 import { root, jiti } from "./lib/loader.mjs";
 
-const hooks = new Map(); const commands = new Map(); const shortcuts = new Map();
+const hooks = new Map(); const commands = new Map(); const shortcuts = new Map(); const tools = new Map();
 const ALL = ["question", "read", "grep", "find", "ls", "write", "edit", "bash", "subagent", "web_search", "lens_diagnostics", "pi_lens_activate_tools", "ast_grep_replace", "lens_diagnostic_mark", "symbol_search", "debug"];
 let active = [...ALL];
 const modes = await jiti.import(path.join(root, "extensions/modes/index.ts"));
-modes.default({ on: (n, fn) => hooks.set(n, fn), registerCommand: (n, def) => commands.set(n, def), registerShortcut: (key, def) => shortcuts.set(key, def), getActiveTools: () => active, setActiveTools: names => { active = names; } });
+modes.default({ on: (n, fn) => hooks.set(n, fn), registerTool: t => tools.set(t.name, t), registerCommand: (n, def) => commands.set(n, def), registerShortcut: (key, def) => shortcuts.set(key, def), getActiveTools: () => active, setActiveTools: names => { active = names; } });
 const call = (toolName, input = {}) => hooks.get("tool_call")({ toolName, input });
 let checks = 0;
 const check = (cond, label) => { assert.ok(cond, "FAIL: " + label); checks++; console.log("ok   " + label); };
@@ -20,13 +20,24 @@ check((await call("debug", { program: "target/debug/app" })).block, "discuss blo
 check(statuses.get("harness-mode") === "MODE: DISCUSS · Tab", "footer displays default mode before the first prompt");
 check(statuses.get("harness-speed") === "Speed: — tok/s", "footer shows speed before usage is available");
 await hooks.get("before_provider_request")({ payload: {} }, ctx);
-check(statuses.get("harness-speed") === "Speed: TTFT … · — tok/s", "footer waits for the first token after the request is sent");
+check(statuses.get("harness-speed") === "Speed: — tok/s", "sending a request does not blank or reset the footer");
 await new Promise(r => setTimeout(r, 5));
 await hooks.get("message_update")({ message: { role: "assistant", usage: { output: 0 } }, assistantMessageEvent: { type: "text_delta" } }, ctx);
-check(/^Speed: TTFT \d+\.\ds · streaming…$/.test(statuses.get("harness-speed")), "footer shows TTFT and streaming while token usage is pending");
+check(statuses.get("harness-speed") === "Speed: — tok/s", "streaming does not change the footer");
 await new Promise(r => setTimeout(r, 5));
 await hooks.get("message_end")({ message: { role: "assistant", usage: { output: 100 } } }, ctx);
-check(/^Speed: TTFT \d+\.\ds · \d+\.\d tok\/s$/.test(statuses.get("harness-speed")), "completed response displays TTFT and generation speed");
+check(/^Speed: \d+\.\d tok\/s · TTFT \d+\.\ds \(1 req\)$/.test(statuses.get("harness-speed")), "the first run shows one average (run and session are the same requests)");
+const afterFirst = statuses.get("harness-speed");
+await hooks.get("before_provider_request")({ payload: {} }, ctx);
+check(statuses.get("harness-speed") === afterFirst, "the averages stay visible while the next request runs");
+await hooks.get("message_end")({ message: { role: "assistant", usage: { output: 5 } } }, ctx);
+check(statuses.get("harness-speed") === afterFirst, "a request with no streamed token is not averaged");
+await hooks.get("agent_start")({}, ctx);
+check(statuses.get("harness-speed") === afterFirst, "a new run keeps the previous run visible until its first request finishes");
+await hooks.get("before_provider_request")({ payload: {} }, ctx);
+await hooks.get("message_update")({ message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta" } }, ctx);
+await hooks.get("message_end")({ message: { role: "assistant", usage: { output: 3 } } }, ctx);
+check(/^Speed: run \d+\.\d tok\/s · TTFT \d+\.\ds \(1 req\) │ session \d+\.\d tok\/s · TTFT \d+\.\ds$/.test(statuses.get("harness-speed")), "once a second run starts, run (restarted) and session averages show separately");
 const { TokenSpeed } = await jiti.import(path.join(root, "extensions/lib/token-speed.ts"));
 const speed = new TokenSpeed();
 speed.start(1000);
@@ -40,6 +51,14 @@ check(speed.update(100, 5000) === undefined, "no rate before the first token");
 speed.firstToken(4000);
 check(speed.update(undefined, 5000) === undefined, "missing usage does not invent a rate");
 check(speed.update(100, 4000) === undefined, "zero duration does not produce an infinite rate");
+const { SpeedAverage, formatAverage } = await jiti.import(path.join(root, "extensions/lib/token-speed.ts"));
+const avg = new SpeedAverage();
+check(formatAverage(avg) === undefined, "no average before a finished request");
+avg.add({ ttft: 2, tokens: 1000, seconds: 10 }); avg.add({ ttft: 4, tokens: 10, seconds: 1 });
+check(Math.abs(avg.rate - 1010 / 11) < 1e-9 && avg.ttft === 3, "tok/s is token-weighted, TTFT is the mean per request");
+check(formatAverage(avg) === "91.8 tok/s · TTFT 3.0s", "average formats as rate and TTFT");
+const t = new TokenSpeed(); t.start(0); t.firstToken(1000);
+check(JSON.stringify(t.complete(101, 3000)) === JSON.stringify({ ttft: 1, tokens: 100, seconds: 2 }) && t.complete(101, 4000) === undefined, "complete returns one sample per request");
 
 await hooks.get("before_agent_start")({});
 check(active.includes("read") && active.includes("grep") && active.includes("ls") && active.includes("find") && active.includes("lens_diagnostics") && active.includes("symbol_search"), "discuss keeps read-only repo + code-intel tools");
@@ -65,6 +84,7 @@ const planPrompt = promptEvent(); await hooks.get("before_agent_start")(planProm
 check(planPrompt.systemPromptOptions.sections.harness_mode.includes("prompts/plan.md") && planPrompt.systemPromptOptions.sections.harness_mode.includes("one goal at a time"), "plan mode routes implementation plans to the mission/goal planner");
 check(active.includes("question") && planPrompt.systemPromptOptions.sections.harness_mode.includes("question tool"), "plan mode keeps the question tool and uses it for interviews");
 check(planPrompt.systemPromptOptions.sections.harness_mode.includes("Never say you will start work this mode cannot do"), "plan mode does not promise work it cannot do");
+check(planPrompt.systemPromptOptions.sections.harness_mode.includes("written only by the \"planner\" subagent") && planPrompt.systemPromptOptions.sections.harness_mode.includes("never switch mode to write one"), "plan mode routes goal-file writes to the planner, not a mode switch");
 const globBlock = await call("bash", { command: "rg -n reshield ../orchestrator/test* 2>/dev/null" });
 check(globBlock.block && globBlock.reason.includes("globs") && globBlock.reason.includes("2>/dev/null"), "plan block reason explains the read-only rules");
 check(active.includes("bash") && active.includes("read") && !active.includes("edit") && !active.includes("write"), "plan keeps read+bash, drops edit/write");
@@ -98,6 +118,40 @@ await shortcuts.get("tab").handler(ctx);
 check(statuses.get("harness-mode") === "MODE: EXECUTE · Tab", "Tab updates the footer to execute");
 check(active.length === ALL.length, "Tab cycles plan to execute");
 check(JSON.parse(fs.readFileSync(path.join(root, "keybindings.json"), "utf8"))["tui.input.tab"] === "ctrl+space", "autocomplete moves to Ctrl+Space");
+{
+  // Resumed session: Pi restores the restricted tool set saved while in discuss mode.
+  let resumed = ALL.filter(t => !["bash", "edit", "write"].includes(t)); const rHooks = new Map(); const rCommands = new Map();
+  (await jiti.import(path.join(root, "extensions/modes/index.ts"))).default({ on: (n, fn) => rHooks.set(n, fn), registerCommand: (n, def) => rCommands.set(n, def), registerShortcut() {}, registerTool() {}, getActiveTools: () => resumed, setActiveTools: names => { resumed = names; } });
+  await rHooks.get("session_start")({}, ctx);
+  await rCommands.get("mode").handler("execute", ctx);
+  check(["bash", "edit", "write"].every(t => resumed.includes(t)), "execute grants bash/edit/write after resuming a restricted session");
+}
+{
+  // Mode changes reach the model: a one-time note after a user switch, and switch_mode mid-run.
+  const notes = [];
+  const run = async () => { const e = promptEvent(); const r = await hooks.get("before_agent_start")(e); notes.push(r?.message?.content); return e; };
+  await commands.get("mode").handler("plan", ctx); await run();
+  await commands.get("mode").handler("execute", ctx); await run();
+  check(/^Mode changed: PLAN -> EXECUTE\. .*edit, write/.test(notes.at(-1)), "first run after a user switch gets a mode-change note");
+  await run();
+  check(notes.at(-1) === undefined, "no note while the mode is unchanged (prompt cache)");
+  await commands.get("mode").handler("plan", ctx); const live = await run();
+  const sw = tools.get("switch_mode"); let asked = 0;
+  const swCtx = answer => ({ ...ctx, ui: { ...ctx.ui, confirm: async () => { asked++; return answer; } } });
+  const declined = await sw.execute("s", { mode: "execute", reason: "write 02-health.md" }, undefined, undefined, swCtx(false));
+  check(asked === 1 && declined.content[0].text.startsWith("User declined") && !active.includes("write"), "declined switch keeps plan mode");
+  const accepted = await sw.execute("s", { mode: "execute", reason: "write 02-health.md" }, undefined, undefined, swCtx(true));
+  check(accepted.content[0].text.startsWith("Mode changed: PLAN -> EXECUTE") && active.includes("write") && active.includes("edit"), "accepted switch grants edit/write mid-run");
+  check(live.systemPromptOptions.sections.harness_mode.startsWith("[MODE: EXECUTE]"), "mid-run switch updates the live harness_mode section for the next turn");
+  await run();
+  check(notes.at(-1) === undefined, "no duplicate note after a switch_mode the model already saw");
+  check((await sw.execute("s", { mode: "execute", reason: "x" }, undefined, undefined, swCtx(true))).content[0].text.startsWith("Already in EXECUTE"), "switching to the current mode is a no-op");
+  await commands.get("mode").handler("plan", ctx); const planRun = await run();
+  const noUi = await sw.execute("s", { mode: "execute", reason: "x" }, undefined, undefined, { ...ctx, hasUI: false });
+  check(noUi.content[0].text.includes("/mode execute") && !active.includes("write"), "without a UI the switch is not granted");
+  check(planRun.systemPromptOptions.sections.harness_mode.includes("call switch_mode") && planRun.systemPromptOptions.sections.harness_mode.includes("newest mode signal wins"), "restricted modes tell the model to use switch_mode and trust the newest mode signal");
+  await commands.get("mode").handler("execute", ctx); await run();
+}
 const questionModule = await jiti.import(path.join(root, "extensions/question.ts"));
 const plain = { fg: (_c, t) => t, bold: t => t };
 const KEY = { up: "\x1b[A", down: "\x1b[B", enter: "\r", space: " ", esc: "\x1b" };
