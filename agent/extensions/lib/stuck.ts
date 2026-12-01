@@ -65,7 +65,15 @@ const FAILURE_WORDS = /fail|error|denied|panic|not permitted|exception|refused|n
 
 export function resultKey(toolName: string, content: readonly { type: string; text?: string }[] | undefined): string | undefined {
 	const text = (content ?? []).map(part => part.type === "text" ? part.text ?? "" : "").join("\n");
-	const tail = text.split("\n").map(line => line.trim()).filter(Boolean).slice(-2).join("\n");
+	// Last two non-empty lines, scanning back from the end instead of splitting the whole output.
+	const last: string[] = [];
+	for (let end = text.length; end > 0 && last.length < 2;) {
+		const start = text.lastIndexOf("\n", end - 1);
+		const line = text.slice(start + 1, end).trim();
+		if (line) last.unshift(line);
+		end = start;
+	}
+	const tail = last.join("\n");
 	if (!tail || !FAILURE_WORDS.test(tail)) return undefined;
 	return `${toolName}\0${tail.replace(/\d+(\.\d+)?/g, "N").replace(/\s+/g, " ")}`;
 }

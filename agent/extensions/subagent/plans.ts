@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { VAULT_ROOT } from "../creds-guard.ts";
+import { expandHome } from "../lib/paths.ts";
 
 /** Reload on each dispatch; {project} is expanded by the planner from its task. */
 export function loadPlanDirectory(cwd: string, filePath = path.join(getAgentDir(), "agents", "planner.json")): string {
@@ -16,8 +16,7 @@ export function loadPlanDirectory(cwd: string, filePath = path.join(getAgentDir(
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`Cannot load plan configuration ${filePath}: ${error}`);
 	}
-	const expanded = directory === "~" ? os.homedir() : directory.startsWith("~/") ? path.join(os.homedir(), directory.slice(2)) : directory;
-	return path.resolve(cwd, expanded);
+	return path.resolve(cwd, expandHome(directory));
 }
 
 export function plannerPrompt(prompt: string, cwd: string, filePath?: string): string {

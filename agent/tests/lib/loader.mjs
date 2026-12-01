@@ -9,6 +9,8 @@ export const modules = path.join(root, "install/releases", version, "node_module
 const require = createRequire(path.join(modules, "@earendil-works/pi-coding-agent/package.json"));
 const { createJiti } = require("jiti");
 const alias = Object.fromEntries(["compat", "oauth", "providers/all"].map(name => [`@earendil-works/pi-ai/${name}`, path.join(modules, "@earendil-works/pi-ai/dist", name + ".js")]));
-Object.assign(alias, Object.fromEntries(["pi-coding-agent", "pi-agent-core", "pi-tui", "pi-ai"].map(name => [`@earendil-works/${name}`, path.join(modules, "@earendil-works", name, "dist", name === "pi-ai" ? "compat.js" : "index.js")])));
+/** Pi packages resolved from the installed release, shared with tests/typecheck.mjs. */
+export const PI_PACKAGES = ["pi-coding-agent", "pi-agent-core", "pi-tui", "pi-ai"];
+Object.assign(alias, Object.fromEntries(PI_PACKAGES.map(name => [`@earendil-works/${name}`, path.join(modules, "@earendil-works", name, "dist", name === "pi-ai" ? "compat.js" : "index.js")])));
 alias.typebox = require.resolve("typebox");
 export const jiti = createJiti(import.meta.url, { alias, fsCache: false, moduleCache: false });

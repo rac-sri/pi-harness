@@ -9,27 +9,23 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isReadOnlyCommand } from "./read-only.ts";
 import { syntaxErrors } from "./syntax-check.ts";
 
 const CHECKED = new Set([".rs", ".go", ".py", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 const MAX_FILES = 10;
 const GIT_TIMEOUT_MS = 3000;
 
-function changedSince(cwd: string, since: number): Promise<string[]> {
-	return new Promise(resolve => {
-		execFile("git", ["-C", cwd, "ls-files", "-m", "-o", "--exclude-standard", "--full-name", "-z"], { timeout: GIT_TIMEOUT_MS, maxBuffer: 8 << 20 }, async (error, stdout) => {
-			if (error) return resolve([]);
-			const root = await new Promise<string | undefined>(r => execFile("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: GIT_TIMEOUT_MS }, (e, out) => r(e ? undefined : out.trim())));
-			if (!root) return resolve([]);
-			const files = [...new Set(stdout.split("\0").filter(f => f && CHECKED.has(path.extname(f).toLowerCase())))].map(f => path.join(root, f));
-			const recent: string[] = [];
-			for (const file of files) {
-				try { if ((await fs.stat(file)).mtimeMs >= since) recent.push(file); } catch {}
-				if (recent.length >= MAX_FILES) break;
-			}
-			resolve(recent);
-		});
-	});
+/** git stdout, or undefined on any error or timeout. */
+const git = (cwd: string, args: string[]) => new Promise<string | undefined>(resolve =>
+	execFile("git", ["-C", cwd, ...args], { timeout: GIT_TIMEOUT_MS, maxBuffer: 8 << 20 }, (error, stdout) => resolve(error ? undefined : stdout)));
+
+async function changedSince(cwd: string, since: number): Promise<string[]> {
+	const [listed, root] = await Promise.all([git(cwd, ["ls-files", "-m", "-o", "--exclude-standard", "--full-name", "-z"]), git(cwd, ["rev-parse", "--show-toplevel"])]);
+	if (listed === undefined || !root) return [];
+	const files = [...new Set(listed.split("\0").filter(f => f && CHECKED.has(path.extname(f).toLowerCase())))].map(f => path.join(root.trim(), f));
+	const mtimes = await Promise.all(files.map(file => fs.stat(file).then(stat => stat.mtimeMs, () => -1)));
+	return files.filter((_, i) => mtimes[i] >= since).slice(0, MAX_FILES);
 }
 
 /** Notes for files changed since `since` that fail to parse; empty if none. */
@@ -51,7 +47,8 @@ export function registerBashSyntax(pi: ExtensionAPI): void {
 	const started = new Map<string, number>();
 	pi.on("tool_call", async event => {
 		// Filesystem mtimes can trail the wall clock slightly; a small margin avoids missing a fast write.
-		if (event.toolName === "bash") started.set(event.toolCallId, Date.now() - 1000);
+		// Read-only commands cannot change files, so they skip the git scan.
+		if (event.toolName === "bash" && !isReadOnlyCommand(String((event.input as { command?: unknown })?.command ?? ""))) started.set(event.toolCallId, Date.now() - 1000);
 		return undefined;
 	});
 	pi.on("tool_result", async (event, ctx) => {

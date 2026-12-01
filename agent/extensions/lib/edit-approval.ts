@@ -1,7 +1,7 @@
 import type { Duplex } from "node:stream";
 import { createInterface } from "node:readline";
 import { isReadOnlyCommand } from "./read-only.ts";
-import { FILE_MUTATING_TOOLS } from "./tools.ts";
+import { FILE_MUTATING_TOOLS, READ_ONLY_LSP_OPERATIONS } from "./tools.ts";
 
 export interface EditRequest {
 	id: string;
@@ -14,9 +14,7 @@ export const EDIT_CHOICES = ["Apply this edit", "Skip this edit", "Edit without 
 
 export function needsEditApproval(toolName: string, input: Record<string, unknown>): boolean {
 	if (toolName === "bash") return !isReadOnlyCommand(String(input.command ?? ""));
-	if (toolName === "lsp_navigation") {
-		return !new Set(["definition", "typeDefinition", "declaration", "references", "hover", "signatureHelp", "documentSymbol", "findSymbol", "workspaceSymbol", "implementation", "prepareCallHierarchy", "incomingCalls", "outgoingCalls", "workspaceDiagnostics", "capabilities"]).has(String(input.operation ?? ""));
-	}
+	if (toolName === "lsp_navigation") return !READ_ONLY_LSP_OPERATIONS.has(String(input.operation ?? ""));
 	return FILE_MUTATING_TOOLS.has(toolName);
 }
 

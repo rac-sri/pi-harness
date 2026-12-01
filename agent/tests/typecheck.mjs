@@ -2,12 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { root, modules, PI_PACKAGES } from "./lib/loader.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const version = fs.readFileSync(path.join(root, "install/current-version"), "utf8").trim();
-const modules = path.join(root, "install/releases", version, "node_modules");
-const paths = Object.fromEntries(["pi-coding-agent", "pi-agent-core", "pi-tui", "pi-ai"].map(name => [`@earendil-works/${name}`, [path.join(modules, "@earendil-works", name, "dist", name === "pi-ai" ? "compat.d.ts" : "index.d.ts")]]));
+const paths = Object.fromEntries(PI_PACKAGES.map(name => [`@earendil-works/${name}`, [path.join(modules, "@earendil-works", name, "dist", name === "pi-ai" ? "compat.d.ts" : "index.d.ts")]]));
 paths.typebox = [path.join(modules, "typebox/build/index.d.mts")];
 const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pi-typecheck-"));
 try {

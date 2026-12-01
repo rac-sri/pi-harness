@@ -12,6 +12,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Key } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isReadOnlyCommand, READ_ONLY_HINT } from "../lib/read-only.ts";
+import { READ_ONLY_LSP_OPERATIONS } from "../lib/tools.ts";
 import { formatAverage, SpeedAverage, TokenSpeed } from "../lib/token-speed.ts";
 
 type Mode = "discuss" | "plan" | "execute";
@@ -83,7 +84,6 @@ let saved: string[] | undefined; // full active set captured when restricting
 const READ_ONLY_TOOLS = new Set(["switch_mode", "question", "review_diff", "read", "grep", "find", "ls", "subagent", "ask_advisor", "web_search", "fetch_content", "get_search_content", "lens_diagnostics", "symbol_search", "ast_grep_search", "ast_grep_outline", "module_report", "read_symbol", "read_enclosing", "project_report", "effective_config", "lsp_navigation"]);
 // Pi's default active tools; EXECUTE always includes them (setActiveTools ignores unregistered names).
 const EXECUTE_CORE_TOOLS = ["read", "bash", "edit", "write"];
-const READ_ONLY_LSP_OPERATIONS = new Set(["definition", "typeDefinition", "declaration", "references", "hover", "signatureHelp", "documentSymbol", "findSymbol", "workspaceSymbol", "implementation", "prepareCallHierarchy", "incomingCalls", "outgoingCalls", "workspaceDiagnostics", "capabilities"]);
 
 export default function (pi: ExtensionAPI) {
 	// Subagent children run under their agent .md capability policy, not session

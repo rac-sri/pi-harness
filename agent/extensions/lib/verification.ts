@@ -4,11 +4,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { getAgentDir, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { canonicalPath, pathDenied } from "../creds-guard.ts";
+import { canonicalPath, denyChecker, pathDenied } from "../creds-guard.ts";
 import { repositoryRoot } from "./writer-lock.ts";
+import { shellQuote as quote } from "./read-only.ts";
 
 const git = "git -c core.fsmonitor=false -c core.untrackedCache=false";
-const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
 export interface Check { id: string; command: string; property: string }
@@ -22,10 +22,47 @@ export interface RunState {
 	version: 1; run: string; repo: string; contract: string; checks: Check[];
 	phase: "pending" | "implemented" | "verified" | "committed";
 	evidence: Evidence[]; commit?: string; verifiedTree?: string;
+	/** Plan checklist ids this run ticked, and the plan file they live in. */
+	ticked?: string[]; plan?: string;
 }
 export interface HarnessInput {
 	action: string; run: string; contract?: string; checks?: Check[];
 	check?: string; seed?: string; timeoutSeconds?: number; files?: string[]; message?: string; force?: boolean;
+	plan?: string; tick?: string[];
+}
+
+const boxLine = (id: string) => new RegExp(`^(\\s*[-*] )\\[( |x|X)\\]( ${id.replace(/[.]/g, "\\.")})(?=[:\\s|]|$)`, "m");
+
+/**
+ * Validate a plan-tick request before any side effect: absolute markdown path outside the checkout
+ * (or ignored by git, so ticking never changes the fingerprint), every id present as a checklist line.
+ */
+async function preparePlanTick(input: HarnessInput, repo: string, ops: BashOperations, signal?: AbortSignal) {
+	if (input.plan === undefined && input.tick === undefined) return undefined;
+	if (!input.plan || !input.tick?.length) throw new Error("plan and tick go together: pass the absolute plan file path and the checklist ids this run finished (e.g. [\"T3\", \"C1\"])");
+	if (!path.isAbsolute(input.plan) || !input.plan.endsWith(".md")) throw new Error("plan must be an absolute path to a .md plan file");
+	const plan = fs.realpathSync(input.plan);
+	if (pathDenied(plan, repo)) throw new Error(`Plan file is protected: ${input.plan}`);
+	if (plan.startsWith(repo + path.sep)) {
+		const ignored = await execute(ops, repo, `${git} check-ignore -q -- ${quote(path.relative(repo, plan))}`, signal);
+		if (ignored.exitCode !== 0) throw new Error("Plan file is inside the checkout and not ignored; ticking it would invalidate the evidence. Keep plans outside the repository or in an ignored directory.");
+	}
+	const text = fs.readFileSync(plan, "utf8");
+	const ids = [...new Set(input.tick)];
+	for (const id of ids) {
+		validateName(id, "checklist id");
+		if (!boxLine(id).test(text)) throw new Error(`Checklist id ${id} not found in ${input.plan}; expected a line like "- [ ] ${id}: ..."`);
+	}
+	return { plan, ids };
+}
+
+/** Flip each id's box to [x]; re-reads the file so concurrent edits to other lines survive. */
+function applyPlanTick(tick: { plan: string; ids: string[] }) {
+	let text = fs.readFileSync(tick.plan, "utf8");
+	for (const id of tick.ids) text = text.replace(boxLine(id), "$1[x]$3");
+	const temporary = `${tick.plan}.${process.pid}.tmp`;
+	fs.writeFileSync(temporary, text);
+	fs.renameSync(temporary, tick.plan);
 }
 
 /**
@@ -34,10 +71,15 @@ export interface HarnessInput {
  * strong models waste turns on redundant post-edit verification), so verify returns it instead.
  */
 export function reusableEvidence(state: RunState, check: Check, tree: string, seed?: string): Evidence | undefined {
-	const latest = state.evidence.filter(item => item.check === check.id).at(-1);
-	if (!latest?.passed || latest.before !== tree || latest.after !== tree || latest.command !== check.command || latest.seed !== seed) return undefined;
-	try { if (digest(fs.readFileSync(latest.outputPath)) !== latest.outputHash) return undefined; } catch { return undefined; }
+	const latest = latestEvidence(state, check.id);
+	if (!latest?.passed || latest.before !== tree || latest.after !== tree || latest.command !== check.command || latest.seed !== seed || !logIntact(latest)) return undefined;
 	return latest;
+}
+
+const latestEvidence = (state: RunState, check: string) => state.evidence.filter(item => item.check === check).at(-1);
+
+function logIntact(evidence: Evidence): boolean {
+	try { return digest(fs.readFileSync(evidence.outputPath)) === evidence.outputHash; } catch { return false; }
 }
 
 async function execute(ops: BashOperations, cwd: string, command: string, signal?: AbortSignal, timeout = 60) {
@@ -57,6 +99,7 @@ export async function fingerprint(repo: string, ops: BashOperations, signal?: Ab
 	repo = fs.realpathSync(repo);
 	const files = (await gitOutput(ops, repo, "ls-files --cached --others --exclude-standard -z", signal)).split("\0").filter(Boolean);
 	const hash = createHash("sha256");
+	const denied = denyChecker(repo);
 	for (const file of [...new Set(files)].sort()) {
 		const target = path.resolve(repo, file);
 		if (!target.startsWith(repo + path.sep)) throw new Error(`Git path escapes repository: ${file}`);
@@ -66,7 +109,7 @@ export async function fingerprint(repo: string, ops: BashOperations, signal?: Ab
 		if (stat.isSymbolicLink()) {
 			hash.update("symlink:" + fs.readlinkSync(target));
 			const resolved = canonicalPath(target, repo);
-			if (!resolved.startsWith(repo + path.sep) || pathDenied(resolved, repo)) throw new Error(`Cannot fingerprint external or protected symlink: ${file}`);
+			if (!resolved.startsWith(repo + path.sep) || denied(resolved)) throw new Error(`Cannot fingerprint external or protected symlink: ${file}`);
 			const linked = fs.statSync(resolved);
 			if (!linked.isFile()) throw new Error(`Directory symlinks require separate verification: ${file}`);
 			hash.update(String(linked.mode & 0o777));
@@ -81,7 +124,7 @@ export async function fingerprint(repo: string, ops: BashOperations, signal?: Ab
 			continue;
 		}
 		if (!stat.isFile()) throw new Error(`Cannot fingerprint special file: ${file}`);
-		if (pathDenied(target, repo)) throw new Error(`Cannot fingerprint protected file: ${file}`);
+		if (denied(target)) throw new Error(`Cannot fingerprint protected file: ${file}`);
 		hash.update(String(stat.mode & 0o777));
 		for await (const chunk of fs.createReadStream(target)) hash.update(chunk);
 	}
@@ -95,9 +138,9 @@ function validateName(value: string, label: string) {
 export function assertVerified(state: RunState, tree: string) {
 	if (!state.checks.length) throw new Error("No required checks defined");
 	for (const check of state.checks) {
-		const evidence = state.evidence.filter(item => item.check === check.id).at(-1);
+		const evidence = latestEvidence(state, check.id);
 		if (!evidence?.passed || evidence.after !== tree || evidence.before !== tree) throw new Error(`Missing, failed, or stale evidence for ${check.id}; rerun against the current checkout`);
-		if (!fs.existsSync(evidence.outputPath) || digest(fs.readFileSync(evidence.outputPath)) !== evidence.outputHash) throw new Error(`Evidence output missing or changed for ${check.id}`);
+		if (!logIntact(evidence)) throw new Error(`Evidence output missing or changed for ${check.id}`);
 	}
 }
 
@@ -122,6 +165,11 @@ export async function runHarnessAction(input: HarnessInput, cwd: string, ops: Ba
 		const temporary = stateFile + ".tmp";
 		fs.writeFileSync(temporary, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
 		fs.renameSync(temporary, stateFile);
+	};
+	/** Mark the run verified when every check now holds on `tree`; otherwise leave it as is. */
+	const promoteIfVerified = (state: RunState, tree: string) => {
+		try { assertVerified(state, tree); } catch { return; }
+		state.phase = "verified"; state.verifiedTree = tree; save(state);
 	};
 	try {
 		fs.writeSync(lock, JSON.stringify({ pid: process.pid, action: input.action, at: new Date().toISOString() }));
@@ -155,11 +203,13 @@ export async function runHarnessAction(input: HarnessInput, cwd: string, ops: Ba
 			const before = await fingerprint(repo, ops, signal);
 			const reused = input.force ? undefined : reusableEvidence(state, check, before, input.seed);
 			if (reused) {
-				try { assertVerified(state, before); state.phase = "verified"; state.verifiedTree = before; save(state); } catch { /* Other checks remain pending or stale. */ }
+				promoteIfVerified(state, before);
 				return { evidence: reused, phase: state.phase, stateFile, failure: undefined as string | undefined, reused: true };
 			}
-			const head = await execute(ops, repo, `${git} rev-parse --verify HEAD`, signal);
-			const gitTree = await execute(ops, repo, `${git} rev-parse --verify 'HEAD^{tree}'`, signal);
+			const [head, gitTree] = await Promise.all([
+				execute(ops, repo, `${git} rev-parse --verify HEAD`, signal),
+				execute(ops, repo, `${git} rev-parse --verify 'HEAD^{tree}'`, signal),
+			]);
 			const id = randomUUID();
 			const outputPath = path.join(directory, id + ".log");
 			const outputFd = fs.openSync(outputPath, "wx", 0o600);
@@ -182,9 +232,10 @@ export async function runHarnessAction(input: HarnessInput, cwd: string, ops: Ba
 			state.phase = "implemented";
 			state.verifiedTree = undefined;
 			save(state);
-			try { assertVerified(state, after); state.phase = "verified"; state.verifiedTree = after; save(state); } catch { /* Other checks remain pending or stale. */ }
+			promoteIfVerified(state, after);
 			return { evidence, phase: state.phase, stateFile, failure, reused: false };
 		} else if (input.action === "complete" || input.action === "checkpoint") {
+			const tick = await preparePlanTick(input, repo, ops, signal);
 			const tree = await fingerprint(repo, ops, signal);
 			assertVerified(state, tree);
 			if (state.phase !== "committed") state.phase = "verified";
@@ -209,16 +260,27 @@ export async function runHarnessAction(input: HarnessInput, cwd: string, ops: Ba
 				state.phase = "committed";
 				save(state);
 			}
+			if (tick) {
+				applyPlanTick(tick);
+				state.ticked = [...new Set([...(state.ticked ?? []), ...tick.ids])];
+				state.plan = tick.plan;
+				save(state);
+			}
 		} else throw new Error("Unknown harness action");
 		return { ...state, stateFile };
 	} finally { fs.closeSync(lock); fs.unlinkSync(lockFile); }
 }
 
-export function formatHarnessResult(input: HarnessInput, result: Awaited<ReturnType<typeof runHarnessAction>>, preview = "") {
+type HarnessResult = Awaited<ReturnType<typeof runHarnessAction>>;
+type VerifyResult = Extract<HarnessResult, { reused: boolean }>;
+/** verify returns one evidence record; every other action returns the run state (evidence array). */
+const isVerifyResult = (result: HarnessResult): result is VerifyResult => "evidence" in result && !Array.isArray(result.evidence);
+
+export function formatHarnessResult(input: HarnessInput, result: HarnessResult, preview = "") {
 	if (input.action === "status") return JSON.stringify(result, null, 2);
-	if ("evidence" in result && !Array.isArray(result.evidence)) {
+	if (isVerifyResult(result)) {
 		const evidence = result.evidence;
-		if ("reused" in result && result.reused) return `${input.check}: passed (files unchanged since the passing run at ${evidence.startedAt}; evidence reused, not rerun). Pass force: true only to rerun deliberately.`;
+		if (result.reused) return `${input.check}: passed (files unchanged since the passing run at ${evidence.startedAt}; evidence reused, not rerun). Pass force: true only to rerun deliberately.`;
 		if (evidence.passed) return `${input.check}: passed (${(evidence.durationMs / 1000).toFixed(1)}s).`;
 		const reason = result.failure ?? (evidence.before !== evidence.after
 			? "Checkout changed during verification."
@@ -226,15 +288,16 @@ export function formatHarnessResult(input: HarnessInput, result: Awaited<ReturnT
 		return `${input.check}: failed. ${reason}\nLog: ${evidence.outputPath}${preview ? "\n" + preview.slice(-2000) : ""}`;
 	}
 	if ("checks" in result) {
-		if (input.action === "complete") return `${result.run}: ${result.phase}. All ${result.checks.length} checks passed.`;
-		if (input.action === "checkpoint") return `${result.run}: committed ${result.commit?.slice(0, 12)}. All ${result.checks.length} checks passed.`;
+		const ticked = input.tick?.length ? ` Ticked ${[...new Set(input.tick)].join(", ")} in the plan.` : "";
+		if (input.action === "complete") return `${result.run}: ${result.phase}. All ${result.checks.length} checks passed.${ticked}`;
+		if (input.action === "checkpoint") return `${result.run}: committed ${result.commit?.slice(0, 12)}. All ${result.checks.length} checks passed.${ticked}`;
 		if (input.action === "define") return `${result.run}: defined ${result.checks.length} required checks.`;
 	}
 	return `${input.run}: ${result.phase}.`;
 }
 
 /** Expanded view: one line per check plus file paths; the full record stays in state.json. */
-function expandedDetails(details: Awaited<ReturnType<typeof runHarnessAction>>, theme: { fg: (color: any, text: string) => string }) {
+function expandedDetails(details: HarnessResult, theme: { fg: (color: any, text: string) => string }) {
 	const lines: string[] = [];
 	const latest = (check: string) => "checks" in details ? details.evidence.filter(e => e.check === check).at(-1) : undefined;
 	if ("checks" in details) for (const check of details.checks) {
@@ -242,7 +305,7 @@ function expandedDetails(details: Awaited<ReturnType<typeof runHarnessAction>>, 
 		const mark = !e ? theme.fg("dim", "·") : e.passed ? theme.fg("success", "✓") : theme.fg("error", "✗");
 		lines.push(`${mark} ${check.id}${e ? theme.fg("dim", ` ${(e.durationMs / 1000).toFixed(1)}s`) : ""} ${theme.fg("muted", check.property)}`);
 	}
-	else if ("evidence" in details && !Array.isArray(details.evidence)) lines.push(theme.fg("dim", `log: ${details.evidence.outputPath}`));
+	else if (isVerifyResult(details)) lines.push(theme.fg("dim", `log: ${details.evidence.outputPath}`));
 	if ("stateFile" in details && details.stateFile) lines.push(theme.fg("dim", `state: ${details.stateFile}`));
 	return lines.join("\n");
 }
@@ -250,7 +313,7 @@ function expandedDetails(details: Awaited<ReturnType<typeof runHarnessAction>>, 
 export function registerVerification(pi: ExtensionAPI, getOperations: () => BashOperations) {
 	pi.registerTool({
 		name: "harness_check", label: "Verification checkpoint",
-		description: "Define an immutable correctness contract and required checks, mark implemented, run sandboxed verification with durable evidence, inspect status, validate completion, or commit explicitly scoped files. Use one run per checkpoint. Evidence must match the current checkout; failed/stale checks block completion. Routine results are concise; status returns full evidence and log paths for review.",
+		description: "Define an immutable correctness contract and required checks, mark implemented, run sandboxed verification with durable evidence, inspect status, validate completion, or commit explicitly scoped files. Use one run per checkpoint. With `plan` and `tick`, a successful complete/checkpoint also marks those checklist ids [x] in the plan file, so no separate plan edit is needed. Evidence must match the current checkout; failed/stale checks block completion. Routine results are concise; status returns full evidence and log paths for review.",
 		parameters: Type.Object({
 			action: Type.Union(["define", "implemented", "verify", "status", "complete", "checkpoint"].map(value => Type.Literal(value))),
 			run: Type.String(), contract: Type.Optional(Type.String()),
@@ -258,6 +321,8 @@ export function registerVerification(pi: ExtensionAPI, getOperations: () => Bash
 			check: Type.Optional(Type.String()), seed: Type.Optional(Type.String()), timeoutSeconds: Type.Optional(Type.Number()),
 			files: Type.Optional(Type.Array(Type.String())), message: Type.Optional(Type.String()),
 			force: Type.Optional(Type.Boolean({ description: "verify only: rerun even when passing evidence for these exact files, command and seed already exists" })),
+			plan: Type.Optional(Type.String({ description: "complete/checkpoint only: absolute path of the plan file whose checklist this run advances" })),
+			tick: Type.Optional(Type.Array(Type.String(), { description: "complete/checkpoint only: checklist ids (e.g. T3, C1) to mark [x] in `plan` once all checks pass (and after the commit, for checkpoint)" })),
 		}),
 		renderCall(args, theme) {
 			const label = args.action === "verify" ? `CHECK ${args.check ?? "…"}` : `CHECK ${args.action ?? "…"}`;
@@ -266,7 +331,7 @@ export function registerVerification(pi: ExtensionAPI, getOperations: () => Bash
 		renderResult(result, { expanded, isPartial }, theme, context) {
 			const text = result.content.filter(block => block.type === "text").map(block => block.text).join("\n");
 			if (isPartial) return new Text(theme.fg("dim", text || "Running…"), 0, 0);
-			const details = result.details as Awaited<ReturnType<typeof runHarnessAction>> | undefined;
+			const details = result.details as HarnessResult | undefined;
 			let summary = text;
 			if (details?.phase) {
 				if (context.args.action === "status" && "checks" in details) {
@@ -285,7 +350,7 @@ export function registerVerification(pi: ExtensionAPI, getOperations: () => Bash
 				preview = (preview + text).slice(-4000);
 			});
 			// Full evidence remains on disk and in details for independent review.
-			return { content: [{ type: "text", text: formatHarnessResult(input, result, preview) }], details: result, isError: "evidence" in result && !Array.isArray(result.evidence) && !result.evidence.passed };
+			return { content: [{ type: "text", text: formatHarnessResult(input, result, preview) }], details: result, isError: isVerifyResult(result) && !result.evidence.passed };
 		},
 	});
 }

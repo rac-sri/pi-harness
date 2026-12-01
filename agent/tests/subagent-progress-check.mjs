@@ -13,7 +13,7 @@ if (process.argv.includes("--mode")) {
   const emit = value => console.log(JSON.stringify(value));
   // Real pi events: args only on tool_execution_start; the end event has toolCallId but no args.
   let callId = 0;
-  const harness = (action, run, phase) => { const toolCallId = `h${++callId}`; emit({ type: "tool_execution_start", toolCallId, toolName: "harness_check", args: { action, run } }); emit({ type: "tool_execution_end", toolCallId, toolName: "harness_check", result: { details: { phase } }, isError: false }); };
+  const harness = (action, run, phase, extra = {}) => { const toolCallId = `h${++callId}`; emit({ type: "tool_execution_start", toolCallId, toolName: "harness_check", args: { action, run, ...extra } }); emit({ type: "tool_execution_end", toolCallId, toolName: "harness_check", result: { details: { phase } }, isError: false }); };
   if (task === "WAIT") { setInterval(() => {}, 1000); }
   else if (task === "STUCK") {
     // The same failing call over and over, then hang: only stuck detection can end it before the deadline.
@@ -27,11 +27,16 @@ if (process.argv.includes("--mode")) {
     emit({ type: "message_start", message: { role: "assistant" } });
     emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta" }, message: { role: "assistant", content: [{ type: "thinking", thinking: "Checking recovery invariant" }] } });
     await new Promise(resolve => setTimeout(resolve, 30));
-    emit({ type: "message_update", assistantMessageEvent: { type: "text_delta" }, message: { role: "assistant", content: [{ type: "text", text: "Live response" }] } });
+    // Real pi updates carry the whole message so far, so the text update still holds the thinking part.
+    emit({ type: "message_update", assistantMessageEvent: { type: "text_delta" }, message: { role: "assistant", content: [{ type: "thinking", thinking: "Checking recovery invariant" }, { type: "text", text: "Live response" }] } });
     emit({ type: "tool_execution_start", toolName: "read", args: { path: "src/state.ts" } });
     emit({ type: "tool_execution_end", toolName: "read", args: {}, isError: false });
     if (["EVIDENCE", "MULTI", "STALE", ...INVALIDATING].includes(task)) {
       for (const action of ["define", "complete"]) harness(action, "C1", action === "complete" ? "verified" : "pending");
+    }
+    if (task.startsWith("PLAN")) {
+      harness("define", "C1", "pending");
+      harness("complete", "C1", "verified", task === "PLAN_TICKED\n## Plan File\n/tmp/goal.md" ? { plan: "/tmp/goal.md", tick: ["T1"] } : {});
     }
     if (task === "MULTI") {
       harness("define", "C2", "pending");
@@ -106,6 +111,12 @@ if (process.argv.includes("--mode")) {
     assert.equal(multi.stopReason, "stop"); checks++;
     const stale = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "STALE", undefined, undefined, undefined, undefined, details);
     assert.match(stale.errorMessage, /completion rejected/); checks++;
+    const untickedPlan = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "PLAN_UNTICKED\n## Plan File\n/tmp/goal.md", undefined, undefined, undefined, undefined, details);
+    assert.match(untickedPlan.errorMessage, /completion rejected: the task has a ## Plan File/); checks++;
+    const tickedPlan = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "PLAN_TICKED\n## Plan File\n/tmp/goal.md", undefined, undefined, undefined, undefined, details);
+    assert.equal(tickedPlan.stopReason, "stop"); checks++;
+    const readOnlyGoal = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "PLAN_PARALLEL\n## Goal (read-only)\n/tmp/goal.md", undefined, undefined, undefined, undefined, details);
+    assert.equal(readOnlyGoal.stopReason, "stop"); checks++;
     for (const task of INVALIDATING) {
       const changed = await subagent.runSingleAgent(fixture, {}, [executor], "executor", task, undefined, undefined, undefined, undefined, details);
       assert.match(changed.errorMessage, /completion rejected/); checks++;

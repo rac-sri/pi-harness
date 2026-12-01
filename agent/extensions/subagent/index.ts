@@ -28,20 +28,23 @@ import {
 	type ExtensionContext,
 	getAgentDir,
 	getMarkdownTheme,
-	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Key, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import { plannerPrompt } from "./plans.ts";
-import { loadRuntimeConfig } from "./runtime.ts";
+import { loadRuntimeConfig, THINKING_SUFFIX } from "./runtime.ts";
 import { createViewer, type ViewerRun } from "./viewer.ts";
 import { FULL_OVERLAY } from "../lib/vim-keys.ts";
 import { acquireWriter } from "../lib/writer-lock.ts";
 import { TokenSpeed } from "../lib/token-speed.ts";
 import { FILE_MUTATING_TOOLS } from "../lib/tools.ts";
 import { createStreakTracker } from "../lib/stuck.ts";
-import { appendDispatchRecord, createDispatchMetrics, stopKind } from "../lib/dispatch-metrics.ts";
+import { appendDispatchRecord, createDispatchMetrics, PROVIDER_UNAVAILABLE, stopKind } from "../lib/dispatch-metrics.ts";
+import { tildePath as shortenPath } from "../lib/paths.ts";
+
+/** Roles dispatched read-only: no writer lock, and guards restrict bash and harness_check. */
+const READ_ONLY_ROLES = new Set(["scout", "reviewer"]);
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -90,11 +93,6 @@ function formatToolCall(
 	args: Record<string, unknown>,
 	themeFg: (color: any, text: string) => string,
 ): string {
-	const shortenPath = (p: string) => {
-		const home = os.homedir();
-		return p.startsWith(home) ? `~${p.slice(home.length)}` : p;
-	};
-
 	switch (toolName) {
 		case "harness_check":
 			return themeFg("accent", `check ${String(args.action ?? "")}`) + themeFg("dim", ` ${String(args.run ?? "")}${args.check ? " / " + String(args.check) : ""}`);
@@ -227,9 +225,6 @@ function isFailedResult(result: SingleResult): boolean {
 	return result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted";
 }
 
-// Match provider failures only in structured model errors, never task/tool output.
-const PROVIDER_UNAVAILABLE = /\b(?:429|402|401|403)\b|usage limit|insufficient (?:account )?funds|quota|rate limit/i;
-
 export function getResultOutput(result: SingleResult): string {
 	if (isFailedResult(result)) {
 		const output = result.errorMessage || result.stderr || getFinalOutput(result.messages) || "(no output)";
@@ -294,9 +289,7 @@ async function writePromptToTempFile(agentName: string, prompt: string): Promise
 	const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
 	const safeName = agentName.replace(/[^\w.-]+/g, "_");
 	const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
-	await withFileMutationQueue(filePath, async () => {
-		await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
-	});
+	await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
 	return { dir: tmpDir, filePath };
 }
 
@@ -385,7 +378,6 @@ export async function runSingleAgent(
 	if (agent.noContext) args.push("--no-context-files");
 
 	let tmpPromptDir: string | null = null;
-	let tmpPromptPath: string | null = null;
 	let scratchDir: string | null = null;
 	let writer: ReturnType<typeof acquireWriter> | undefined;
 	let runtime: ReturnType<typeof loadRuntimeConfig>;
@@ -422,15 +414,14 @@ export async function runSingleAgent(
 
 	try {
 		runtime = loadRuntimeConfig(undefined, { role: agent.name, model });
-		if (!args.includes("--thinking") && !/:(off|minimal|low|medium|high|xhigh)$/.test(model ?? "") && runtime.thinking[agent.name]) args.push("--thinking", runtime.thinking[agent.name]);
-		if (agent.tools === undefined || agent.tools.some(t => FILE_MUTATING_TOOLS.has(t) || t === "bash" || t === "harness_check") && !["scout", "reviewer"].includes(agent.name)) writer = acquireWriter(cwd ?? defaultCwd);
+		if (!args.includes("--thinking") && !THINKING_SUFFIX.test(model ?? "") && runtime.thinking[agent.name]) args.push("--thinking", runtime.thinking[agent.name]);
+		if (agent.tools === undefined || agent.tools.some(t => FILE_MUTATING_TOOLS.has(t) || t === "bash" || t === "harness_check") && !READ_ONLY_ROLES.has(agent.name)) writer = acquireWriter(cwd ?? defaultCwd);
 		emitUpdate(true);
 		const systemPrompt = agent.name === "planner" ? plannerPrompt(agent.systemPrompt, cwd ?? defaultCwd) : agent.systemPrompt;
 		if (systemPrompt.trim()) {
 			const tmp = await writePromptToTempFile(agent.name, systemPrompt);
 			tmpPromptDir = tmp.dir;
-			tmpPromptPath = tmp.filePath;
-			args.push("--append-system-prompt", tmpPromptPath);
+			args.push("--append-system-prompt", tmp.filePath);
 		}
 
 		args.push(`Task: ${task}`);
@@ -449,7 +440,7 @@ export async function runSingleAgent(
 				cwd: effectiveCwd,
 				shell: false,
 				stdio: ["ignore", "pipe", "pipe", "pipe"],
-				env: { ...process.env, PI_SUBAGENT_CHILD: "1", PI_EXECUTOR_EDIT_APPROVAL: agent.name === "executor" ? "1" : "0", PI_SUBAGENT_READ_ONLY: process.env.PI_SUBAGENT_READ_ONLY === "1" || ["scout", "reviewer"].includes(agent.name) ? "1" : "0" },
+				env: { ...process.env, PI_SUBAGENT_CHILD: "1", PI_EXECUTOR_EDIT_APPROVAL: agent.name === "executor" ? "1" : "0", PI_SUBAGENT_READ_ONLY: process.env.PI_SUBAGENT_READ_ONLY === "1" || READ_ONLY_ROLES.has(agent.name) ? "1" : "0" },
 				detached: true,
 			});
 			if (proc.pid) writer?.childStarted(proc.pid);
@@ -457,16 +448,27 @@ export async function runSingleAgent(
 			const speed = new TokenSpeed();
 			let limitReason: string | undefined;
 			const checkpointRuns = new Map<string, boolean>();
+			// A task with a `## Plan File` section must advance that plan's checklist through harness_check.
+			const expectsPlanTick = agent.name === "executor" && /^## Plan File\s*$/m.test(task);
+			let planTicked = false;
 			// tool_execution_end carries no args; remember them from tool_execution_start.
 			const toolArgs = new Map<string, any>();
 			const streaks = createStreakTracker();
 			let killTimer: NodeJS.Timeout | undefined;
 			let closed = false;
+			const signalGroup = (name: NodeJS.Signals) => {
+				if (closed) return;
+				try { if (proc.pid) process.kill(-proc.pid, name); } catch { proc.kill(name); }
+			};
+			// SIGTERM the child's process group now, SIGKILL it 5s later if it is still running.
+			const terminate = () => {
+				signalGroup("SIGTERM");
+				killTimer ??= setTimeout(() => signalGroup("SIGKILL"), 5000);
+			};
 			const stopForLimit = (reason: string) => {
 				if (limitReason) return;
 				limitReason = reason;
-				try { if (proc.pid) process.kill(-proc.pid, "SIGTERM"); } catch { proc.kill("SIGTERM"); }
-				killTimer = setTimeout(() => { try { if (proc.pid) process.kill(-proc.pid, "SIGKILL"); } catch { proc.kill("SIGKILL"); } }, 5000);
+				terminate();
 			};
 			let remainingMs = runtime.timeoutSeconds * 1000;
 			let deadlineStarted = Date.now();
@@ -534,7 +536,11 @@ export async function runSingleAgent(
 					if (event.toolName === "harness_check" && args?.run) {
 						const action = args.action;
 						if (action === "define" && !event.isError) checkpointRuns.set(args.run, false);
-						if (["complete", "checkpoint"].includes(action)) checkpointRuns.set(args.run, !event.isError && ["verified", "committed"].includes(event.result?.details?.phase));
+						if (["complete", "checkpoint"].includes(action)) {
+							const ok = !event.isError && ["verified", "committed"].includes(event.result?.details?.phase);
+							checkpointRuns.set(args.run, ok);
+							if (ok && Array.isArray(args.tick) && args.tick.length) planTicked = true;
+						}
 						if (["implemented", "verify"].includes(action)) checkpointRuns.set(args.run, false);
 					}
 					metrics.toolEnd(Boolean(event.isError));
@@ -580,32 +586,45 @@ export async function runSingleAgent(
 				}
 			};
 
+			// Scan only the newly arrived text for newlines; a long JSON line spans many chunks.
+			let scanFrom = 0;
 			proc.stdout!.on("data", (data) => {
 				buffer += data.toString();
-				const lines = buffer.split("\n");
-				buffer = lines.pop() || "";
-				for (const line of lines) processLine(line);
+				let start = 0;
+				for (let nl = buffer.indexOf("\n", scanFrom); nl !== -1; nl = buffer.indexOf("\n", scanFrom)) {
+					processLine(buffer.slice(start, nl));
+					start = scanFrom = nl + 1;
+				}
+				buffer = buffer.slice(start);
+				scanFrom = buffer.length;
 			});
 
 			proc.stderr!.on("data", (data) => {
 				currentResult.stderr = (currentResult.stderr + data.toString()).slice(-65536);
 			});
 
-				let killProc: (() => void) | undefined;
-				proc.on("close", (code) => {
-					closed = true;
-					closeApprovals();
-					clearTimeout(deadline);
-					clearInterval(heartbeat);
-					if (killTimer) clearTimeout(killTimer);
-					if (killProc) signal?.removeEventListener("abort", killProc);
-					if (buffer.trim()) processLine(buffer);
-					if (limitReason) { currentResult.stopReason = "error"; currentResult.errorMessage = limitReason; }
-					if (agent.name === "executor" && (!checkpointRuns.size || [...checkpointRuns.values()].some(value => !value))) {
-						currentResult.stopReason = "error";
-						currentResult.errorMessage ??= "Executor completion rejected: required harness_check completion/checkpoint evidence is missing or was followed by further edits/commands.";
-					}
-					resolve(code ?? 1);
+			const killProc = () => {
+				wasAborted = true;
+				terminate();
+			};
+			proc.on("close", (code) => {
+				closed = true;
+				closeApprovals();
+				clearTimeout(deadline);
+				clearInterval(heartbeat);
+				if (killTimer) clearTimeout(killTimer);
+				signal?.removeEventListener("abort", killProc);
+				if (buffer.trim()) processLine(buffer);
+				if (limitReason) { currentResult.stopReason = "error"; currentResult.errorMessage = limitReason; }
+				if (agent.name === "executor" && (!checkpointRuns.size || [...checkpointRuns.values()].some(value => !value))) {
+					currentResult.stopReason = "error";
+					currentResult.errorMessage ??= "Executor completion rejected: required harness_check completion/checkpoint evidence is missing or was followed by further edits/commands.";
+				}
+				if (expectsPlanTick && !planTicked && !currentResult.errorMessage) {
+					currentResult.stopReason = "error";
+					currentResult.errorMessage = "Executor completion rejected: the task has a ## Plan File but no harness_check complete/checkpoint passed `plan` and `tick`, so the plan checklist was not updated. Resume the executor and have it call complete with plan and tick for the verified ids.";
+				}
+				resolve(code ?? 1);
 			});
 
 			proc.on("error", (error) => {
@@ -617,20 +636,8 @@ export async function runSingleAgent(
 				resolve(1);
 			});
 
-			if (signal) {
-					const sendSignal = (name: NodeJS.Signals) => {
-						if (closed) return;
-						try { if (proc.pid) process.kill(-proc.pid, name); }
-						catch { proc.kill(name); }
-					};
-					killProc = () => {
-						wasAborted = true;
-						sendSignal("SIGTERM");
-						killTimer = setTimeout(() => sendSignal("SIGKILL"), 5000);
-				};
-				if (signal.aborted) killProc();
-				else signal.addEventListener("abort", killProc, { once: true });
-			}
+			if (signal?.aborted) killProc();
+			else signal?.addEventListener("abort", killProc, { once: true });
 		});
 
 		currentResult.exitCode = exitCode;
@@ -655,24 +662,9 @@ export async function runSingleAgent(
 			turns: currentResult.usage.turns, ...metrics.snapshot(),
 			input: currentResult.usage.input, output: currentResult.usage.output, cacheRead: currentResult.usage.cacheRead, cost: currentResult.usage.cost,
 		});
-		if (tmpPromptPath)
-			try {
-				fs.unlinkSync(tmpPromptPath);
-			} catch {
-				/* ignore */
-			}
-		if (tmpPromptDir)
-			try {
-				fs.rmdirSync(tmpPromptDir);
-			} catch {
-				/* ignore */
-			}
-		if (scratchDir)
-			try {
-				fs.rmSync(scratchDir, { recursive: true, force: true });
-			} catch {
-				/* ignore */
-			}
+		for (const dir of [tmpPromptDir, scratchDir]) {
+			if (dir) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Best-effort temp cleanup. */ }
+		}
 	}
 }
 
@@ -708,6 +700,7 @@ const SubagentParams = Type.Object({
 export default function (pi: ExtensionAPI) {
 	let selectEdit: Parameters<typeof createEditApproval>[0] = async () => undefined;
 	const editApproval = createEditApproval((request, approvalSignal) => selectEdit(request, approvalSignal));
+	const approveEdit: ApproveEdit = (request, approvalSignal) => editApproval.request(request, approvalSignal);
 	pi.on("session_start", async () => { editApproval.reset(); liveRuns.length = 0; });
 	const openViewer = async (ctx: ExtensionContext) => {
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
@@ -733,7 +726,7 @@ export default function (pi: ExtensionAPI) {
 				const shown = preview.split("\n").slice(0, 8).join("\n").slice(0, 1000);
 				return ctx.ui.select(`Apply executor edit?\n${request.cwd}\n${request.toolName}\n${shown}${shown.length < preview.length ? "\n(preview truncated; full arguments are in the tool call)" : ""}`, EDIT_CHOICES, { signal: approvalSignal });
 			};
-			const agentScope: AgentScope = params.agentScope ?? "user";
+			const agentScope: AgentScope = (params.agentScope as AgentScope | undefined) ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
@@ -833,7 +826,7 @@ export default function (pi: ExtensionAPI) {
 						signal,
 						chainUpdate,
 						makeDetails("chain"),
-						(request, approvalSignal) => editApproval.request(request, approvalSignal),
+						approveEdit,
 					);
 					results.push(result);
 
@@ -913,7 +906,7 @@ export default function (pi: ExtensionAPI) {
 							}
 						},
 						makeDetails("parallel"),
-						(request, approvalSignal) => editApproval.request(request, approvalSignal),
+						approveEdit,
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -940,44 +933,37 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			if (params.agent && params.task) {
-				const result = await runSingleAgent(
-					ctx.cwd,
-					dispatchDefaults,
-					agents,
-					params.agent,
-					params.task,
-					params.cwd,
-					undefined,
-					signal,
-					onUpdate,
-					makeDetails("single"),
-					(request, approvalSignal) => editApproval.request(request, approvalSignal),
-				);
-				const isError = isFailedResult(result);
-				if (isError) {
-					const errorMsg = getResultOutput(result);
-					return {
-						content: [{ type: "text", text: truncateOutput(`Agent ${result.stopReason || "failed"}: ${errorMsg}`) }],
-						details: makeDetails("single")([result]),
-						isError: true,
-					};
-				}
+			// modeCount === 1 and the chain/parallel branches returned, so this is single mode.
+			const result = await runSingleAgent(
+				ctx.cwd,
+				dispatchDefaults,
+				agents,
+				params.agent!,
+				params.task!,
+				params.cwd,
+				undefined,
+				signal,
+				onUpdate,
+				makeDetails("single"),
+				approveEdit,
+			);
+			const isError = isFailedResult(result);
+			if (isError) {
+				const errorMsg = getResultOutput(result);
 				return {
-					content: [{ type: "text", text: truncateOutput(getFinalOutput(result.messages) || "(no output)") }],
+					content: [{ type: "text", text: truncateOutput(`Agent ${result.stopReason || "failed"}: ${errorMsg}`) }],
 					details: makeDetails("single")([result]),
+					isError: true,
 				};
 			}
-
-			const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
 			return {
-				content: [{ type: "text", text: `Invalid parameters. Available agents: ${available}` }],
-				details: makeDetails("single")([]),
+				content: [{ type: "text", text: truncateOutput(getFinalOutput(result.messages) || "(no output)") }],
+				details: makeDetails("single")([result]),
 			};
 		},
 
 		renderCall(args, theme, _context) {
-			const scope: AgentScope = args.agentScope ?? "user";
+			const scope: AgentScope = (args.agentScope as AgentScope | undefined) ?? "user";
 			if (args.chain && args.chain.length > 0) {
 				let text =
 					theme.fg("toolTitle", theme.bold("subagent ")) +
@@ -1045,6 +1031,11 @@ export default function (pi: ExtensionAPI) {
 				return container;
 			}
 			const mdTheme = getMarkdownTheme();
+			const addToolCalls = (container: Container, items: DisplayItem[]) => {
+				for (const item of items) {
+					if (item.type === "toolCall") container.addChild(new Text(theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)), 0, 0));
+				}
+			};
 			const addThinking = (container: Container, r: SingleResult) => {
 				const thinking = r.messages.flatMap(message => message.role === "assistant" ? message.content.filter(part => part.type === "thinking").map(part => part.type === "thinking" ? part.thinking : "") : []).join("\n\n");
 				if (thinking) {
@@ -1094,16 +1085,7 @@ export default function (pi: ExtensionAPI) {
 					if (displayItems.length === 0 && !finalOutput) {
 						container.addChild(new Text(theme.fg("muted", "(no output)"), 0, 0));
 					} else {
-						for (const item of displayItems) {
-							if (item.type === "toolCall")
-								container.addChild(
-									new Text(
-										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
-										0,
-										0,
-									),
-								);
-						}
+						addToolCalls(container, displayItems);
 						if (finalOutput) {
 							container.addChild(new Spacer(1));
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
@@ -1143,176 +1125,48 @@ export default function (pi: ExtensionAPI) {
 				return total;
 			};
 
-			if (details.mode === "chain") {
-				const successCount = details.results.filter((r) => r.exitCode === 0).length;
-				const icon = successCount === details.results.length ? theme.fg("success", "✓") : theme.fg("error", "✗");
+			if (details.mode === "chain" || details.mode === "parallel") {
+				// Live runs returned earlier, so every result here has finished.
+				const chain = details.mode === "chain";
+				const results = details.results;
+				const ok = (r: SingleResult) => chain ? r.exitCode === 0 : !isFailedResult(r);
+				const successCount = results.filter(ok).length;
+				const icon = successCount === results.length ? theme.fg("success", "✓") : chain ? theme.fg("error", "✗") : theme.fg("warning", "◐");
+				const title = `${icon} ${theme.fg("toolTitle", theme.bold(chain ? "chain " : "parallel "))}${theme.fg("accent", `${successCount}/${results.length} ${chain ? "steps" : "tasks"}`)}`;
+				const heading = (r: SingleResult) => `${theme.fg("muted", chain ? `─── Step ${r.step}: ` : "─── ")}${theme.fg("accent", r.agent)} ${ok(r) ? theme.fg("success", "✓") : theme.fg("error", "✗")}`;
+				const total = formatUsageStats(aggregateUsage(results));
 
 				if (expanded) {
 					const container = new Container();
-					container.addChild(
-						new Text(
-							icon +
-								" " +
-								theme.fg("toolTitle", theme.bold("chain ")) +
-								theme.fg("accent", `${successCount}/${details.results.length} steps`),
-							0,
-							0,
-						),
-					);
-
-					for (const r of details.results) {
-						const rIcon = r.exitCode === 0 ? theme.fg("success", "✓") : theme.fg("error", "✗");
-						const displayItems = getDisplayItems(r.messages);
+					container.addChild(new Text(title, 0, 0));
+					for (const r of results) {
 						const finalOutput = getFinalOutput(r.messages);
-
 						container.addChild(new Spacer(1));
-						container.addChild(
-							new Text(
-								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}`,
-								0,
-								0,
-							),
-						);
+						container.addChild(new Text(heading(r), 0, 0));
 						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
-
-						// Show tool calls
-						for (const item of displayItems) {
-							if (item.type === "toolCall") {
-								container.addChild(
-									new Text(
-										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
-										0,
-										0,
-									),
-								);
-							}
-						}
-
+						addToolCalls(container, getDisplayItems(r.messages));
 						addThinking(container, r);
-						// Show final output as markdown
 						if (finalOutput) {
 							container.addChild(new Spacer(1));
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
-
-						const stepUsage = formatUsageStats(r.usage, r.model);
-						if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
+						const usage = formatUsageStats(r.usage, r.model);
+						if (usage) container.addChild(new Text(theme.fg("dim", usage), 0, 0));
 					}
-
-					const usageStr = formatUsageStats(aggregateUsage(details.results));
-					if (usageStr) {
+					if (total) {
 						container.addChild(new Spacer(1));
-						container.addChild(new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0));
+						container.addChild(new Text(theme.fg("dim", `Total: ${total}`), 0, 0));
 					}
 					return container;
 				}
 
-				// Collapsed view
-				let text =
-					icon +
-					" " +
-					theme.fg("toolTitle", theme.bold("chain ")) +
-					theme.fg("accent", `${successCount}/${details.results.length} steps`);
-				for (const r of details.results) {
-					const rIcon = r.exitCode === 0 ? theme.fg("success", "✓") : theme.fg("error", "✗");
+				let text = title;
+				for (const r of results) {
 					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}`;
-					if (displayItems.length === 0) text += `\n${theme.fg("muted", "(no output)")}`;
-					else text += `\n${renderDisplayItems(displayItems, 5)}`;
+					text += `\n\n${heading(r)}\n${displayItems.length ? renderDisplayItems(displayItems, 5) : theme.fg("muted", "(no output)")}`;
 				}
-				const usageStr = formatUsageStats(aggregateUsage(details.results));
-				if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
+				if (total) text += `\n\n${theme.fg("dim", `Total: ${total}`)}`;
 				text += `\n${theme.fg("muted", "(Ctrl+O to expand · Ctrl+Alt+A full transcripts)")}`;
-				return new Text(text, 0, 0);
-			}
-
-			if (details.mode === "parallel") {
-				const running = details.results.filter((r) => r.exitCode === -1).length;
-				const successCount = details.results.filter((r) => r.exitCode !== -1 && !isFailedResult(r)).length;
-				const failCount = details.results.filter((r) => r.exitCode !== -1 && isFailedResult(r)).length;
-				const isRunning = running > 0;
-				const icon = isRunning
-					? theme.fg("warning", "⏳")
-					: failCount > 0
-						? theme.fg("warning", "◐")
-						: theme.fg("success", "✓");
-				const status = isRunning
-					? `${successCount + failCount}/${details.results.length} done, ${running} running`
-					: `${successCount}/${details.results.length} tasks`;
-
-				if (expanded && !isRunning) {
-					const container = new Container();
-					container.addChild(
-						new Text(
-							`${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`,
-							0,
-							0,
-						),
-					);
-
-					for (const r of details.results) {
-						const rIcon = isFailedResult(r) ? theme.fg("error", "✗") : theme.fg("success", "✓");
-						const displayItems = getDisplayItems(r.messages);
-						const finalOutput = getFinalOutput(r.messages);
-
-						container.addChild(new Spacer(1));
-						container.addChild(
-							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}`, 0, 0),
-						);
-						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
-
-						// Show tool calls
-						for (const item of displayItems) {
-							if (item.type === "toolCall") {
-								container.addChild(
-									new Text(
-										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
-										0,
-										0,
-									),
-								);
-							}
-						}
-
-						addThinking(container, r);
-						// Show final output as markdown
-						if (finalOutput) {
-							container.addChild(new Spacer(1));
-							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
-						}
-
-						const taskUsage = formatUsageStats(r.usage, r.model);
-						if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
-					}
-
-					const usageStr = formatUsageStats(aggregateUsage(details.results));
-					if (usageStr) {
-						container.addChild(new Spacer(1));
-						container.addChild(new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0));
-					}
-					return container;
-				}
-
-				// Collapsed view (or still running)
-				let text = `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`;
-				for (const r of details.results) {
-					const rIcon =
-						r.exitCode === -1
-							? theme.fg("warning", "⏳")
-							: isFailedResult(r)
-								? theme.fg("error", "✗")
-								: theme.fg("success", "✓");
-					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
-					if (displayItems.length === 0)
-						text += `\n${theme.fg("muted", r.exitCode === -1 ? "(running...)" : "(no output)")}`;
-					else text += `\n${renderDisplayItems(displayItems, 5)}`;
-				}
-				if (!isRunning) {
-					const usageStr = formatUsageStats(aggregateUsage(details.results));
-					if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
-				}
-				if (!expanded) text += `\n${theme.fg("muted", "(Ctrl+O to expand · Ctrl+Alt+A full transcripts)")}`;
 				return new Text(text, 0, 0);
 			}
 

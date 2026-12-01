@@ -5,9 +5,8 @@
  * restrictions on bash commands at the OS level (sandbox-exec on macOS,
  * bubblewrap on Linux).
  *
- * Note: this example intentionally overrides the built-in `bash` tool to show
- * how built-in tools can be replaced. Alternatively, you could sandbox `bash`
- * via `tool_call` input mutation without replacing the tool.
+ * It replaces the built-in `bash` tool and also supplies the sandboxed shell
+ * that harness_check verification and the debugger run through.
  *
  * Config files (project settings may only tighten global policy):
  * - ~/.pi/agent/extensions/sandbox.json (global)
@@ -33,10 +32,6 @@
  * - `pi -e ./sandbox` - sandbox enabled with default/config settings
  * - `pi -e ./sandbox --no-sandbox` - disable sandboxing
  * - `/sandbox` - show current sandbox configuration
- *
- * Setup:
- * 1. Copy sandbox/ directory to ~/.pi/agent/extensions/
- * 2. Run `npm install` in ~/.pi/agent/extensions/sandbox/
  *
  * Linux also requires: bubblewrap, socat, ripgrep
  */
@@ -158,18 +153,8 @@ function deepMerge(base: SandboxConfig, overrides: Partial<SandboxConfig>): Sand
 		result.filesystem = { ...base.filesystem, ...overrides.filesystem };
 	}
 
-	const extOverrides = overrides as {
-		ignoreViolations?: Record<string, string[]>;
-		enableWeakerNestedSandbox?: boolean;
-	};
-	const extResult = result as { ignoreViolations?: Record<string, string[]>; enableWeakerNestedSandbox?: boolean };
-
-	if (extOverrides.ignoreViolations) {
-		extResult.ignoreViolations = extOverrides.ignoreViolations;
-	}
-	if (extOverrides.enableWeakerNestedSandbox !== undefined) {
-		extResult.enableWeakerNestedSandbox = extOverrides.enableWeakerNestedSandbox;
-	}
+	if (overrides.ignoreViolations) result.ignoreViolations = overrides.ignoreViolations;
+	if (overrides.enableWeakerNestedSandbox !== undefined) result.enableWeakerNestedSandbox = overrides.enableWeakerNestedSandbox;
 
 	return result;
 }
@@ -270,12 +255,13 @@ export default function (pi: ExtensionAPI) {
 	const localCwd = process.cwd();
 	const localBash = createBashTool(localCwd);
 
+	// sandboxEnabled implies initialized; sandboxInitialized only decides whether shutdown resets the runtime.
 	let sandboxEnabled = false;
 	let sandboxInitialized = false;
 	let explicitlyDisabled = false;
 	const toolOperations = () => {
 		if (explicitlyDisabled) return createLocalBashOperations();
-		if (!sandboxEnabled || !sandboxInitialized) throw new Error("Sandbox unavailable: verification blocked");
+		if (!sandboxEnabled) throw new Error("Sandbox unavailable: verification blocked");
 		return createSandboxedBashOps();
 	};
 	registerVerification(pi, toolOperations);
@@ -289,7 +275,7 @@ export default function (pi: ExtensionAPI) {
 		...localBash,
 		label: "bash (sandboxed)",
 		async execute(id, params, signal, onUpdate, _ctx) {
-			if (!sandboxEnabled || !sandboxInitialized) {
+			if (!sandboxEnabled) {
 				if (explicitlyDisabled) return localBash.execute(id, params, signal, onUpdate);
 				throw new Error("Sandbox unavailable: bash blocked. Fix initialization or explicitly launch with --no-sandbox.");
 			}
@@ -303,14 +289,14 @@ export default function (pi: ExtensionAPI) {
 
 	// Small models rerun a sandbox denial with small variations for dozens of calls; name it on the first one.
 	pi.on("tool_result", async (event) => {
-		if (event.toolName !== "bash" || !sandboxEnabled || !sandboxInitialized) return;
+		if (event.toolName !== "bash" || !sandboxEnabled) return;
 		const note = sandboxDenialNote(event.content);
 		if (note) return { content: [...event.content, { type: "text", text: note }] };
 	});
 
 	pi.on("user_bash", () => {
 		if (explicitlyDisabled) return;
-		if (!sandboxEnabled || !sandboxInitialized) return { operations: { exec: async () => { throw new Error("Sandbox unavailable: bash blocked"); } } };
+		if (!sandboxEnabled) return { operations: { exec: async () => { throw new Error("Sandbox unavailable: bash blocked"); } } };
 		return { operations: createSandboxedBashOps() };
 	});
 
@@ -327,7 +313,6 @@ export default function (pi: ExtensionAPI) {
 
 		if (noSandbox) {
 			explicitlyDisabled = true;
-			sandboxEnabled = false;
 			ctx.ui.notify("Sandbox disabled via --no-sandbox", "warning");
 			return;
 		}
@@ -341,31 +326,24 @@ export default function (pi: ExtensionAPI) {
 
 		if (!config.enabled) {
 			explicitlyDisabled = true;
-			sandboxEnabled = false;
 			ctx.ui.notify("Sandbox disabled via config", "info");
 			return;
 		}
 
 		const platform = process.platform;
 		if (platform !== "darwin" && platform !== "linux") {
-			sandboxEnabled = false;
 			ctx.ui.notify(`Sandbox not supported on ${platform}`, "warning");
 			return;
 		}
 
 		try {
-			const configExt = config as unknown as {
-				ignoreViolations?: Record<string, string[]>;
-				enableWeakerNestedSandbox?: boolean;
-			};
-
 			const worktreePaths = worktreeGitPaths(ctx.cwd);
 			if (worktreePaths.length) config.filesystem = { ...config.filesystem, allowWrite: [...config.filesystem.allowWrite, ...worktreePaths] };
 			await SandboxManager.initialize({
 				network: config.network,
 				filesystem: config.filesystem,
-				ignoreViolations: configExt.ignoreViolations,
-				enableWeakerNestedSandbox: configExt.enableWeakerNestedSandbox,
+				ignoreViolations: config.ignoreViolations,
+				enableWeakerNestedSandbox: config.enableWeakerNestedSandbox,
 			});
 
 			sandboxEnabled = true;

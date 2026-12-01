@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { root, jiti } from "../tests/lib/loader.mjs";
+import { readJsonl } from "../tests/lib/jsonl.mjs";
 
 const arg = name => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined;
 const verbose = process.argv.includes("--verbose");
@@ -65,7 +66,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const seen = [];
   let calls = 0, blocked = 0, allowed = 0, accepted = 0;
   for (const file of files) {
-    const entries = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+    const entries = readJsonl(file);
     calls += entries.reduce((n, e) => n + (e.message?.role === "assistant" && Array.isArray(e.message.content) ? e.message.content.filter(b => b?.type === "toolCall").length : 0), 0);
     for (const change of await replaySession(entries, guards)) {
       seen.push(change.key);

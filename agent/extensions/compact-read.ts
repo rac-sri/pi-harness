@@ -1,6 +1,6 @@
-import os from "node:os";
 import { createReadToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { tildePath } from "./lib/paths.ts";
 
 /** Keep the native read operation; only replace its terminal presentation. */
 export default function compactRead(pi: ExtensionAPI) {
@@ -10,9 +10,7 @@ export default function compactRead(pi: ExtensionAPI) {
 		// The default tool shell paints successful reads green, like mutations.
 		renderShell: "self",
 		renderCall(args, theme) {
-			const home = os.homedir();
-			const rawPath = args.path || "…";
-			const filePath = rawPath.startsWith(home + "/") ? "~" + rawPath.slice(home.length) : rawPath;
+			const filePath = tildePath(args.path || "…");
 			const start = args.offset ?? 1;
 			const range = args.offset !== undefined || args.limit !== undefined
 				? `:${start}${args.limit !== undefined ? `–${start + args.limit - 1}` : ""}` : "";

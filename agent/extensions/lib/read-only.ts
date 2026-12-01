@@ -29,6 +29,9 @@ function safeSegment(words: string[]): boolean {
 }
 
 /** Shown when a command is blocked, so the model can retry correctly on the first attempt. */
+/** POSIX single-quote one shell word. */
+export const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+
 export const READ_ONLY_HINT = "Allowed: ls cat head tail grep rg find stat wc du pwd echo sort uniq cut tr date, and git status/log/diff/show/blame/ls-files/rev-parse (log/diff/show/blame need --no-ext-diff --no-textconv), joined by |, && or ;. Not allowed: globs like dir/test* (use rg -g 'test*' or find -name), redirects including 2>/dev/null, $, backticks, (), {}, [], < and >. Retry without them.";
 
 /** Conservative shell subset: no expansions, redirects, substitutions or scripts. */

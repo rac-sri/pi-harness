@@ -30,19 +30,7 @@ List with exact line ranges:
 3. ...
 
 ## Key Code
-Critical types, interfaces, or functions:
-
-```typescript
-interface Example {
-  // actual code from the files
-}
-```
-
-```typescript
-function keyFunction() {
-  // actual implementation
-}
-```
+Signatures of the critical types, interfaces and functions, each with its `path:line`. Quote bodies only when the next agent cannot work without them.
 
 ## Architecture
 Brief explanation of how the pieces connect.
