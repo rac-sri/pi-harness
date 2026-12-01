@@ -27,7 +27,7 @@ if (process.argv.includes("--mode")) {
 	check(configuredModel(modelConfig, "reviewer") === "provider/default", "null role uses JSON default");
 	check(configuredModel(modelConfig, "scout") === "provider/default", "missing role uses JSON default");
 	check(configuredModel(modelConfig, "planner") === "provider/planner:high", "explicit JSON role wins");
-	check(discoverAgents(root, "user").agents.find(a => a.name === "reviewer").model === loadModelOverrides().default, "discovery applies JSON default to reviewer");
+	check(discoverAgents(root, "user").agents.find(a => a.name === "reviewer").model === configuredModel(loadModelOverrides(), "reviewer"), "discovery applies the JSON-resolved model to reviewer");
 	assert.throws(() => loadModelOverrides(path.join(root, "missing-model-file.json")), /Cannot load/); checks++;
 	const launchFixture = fs.mkdtempSync(path.join(os.tmpdir(), "pi-launch-test-"));
 	try {

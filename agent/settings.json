@@ -12,11 +12,14 @@
       },
       "lmstudio/inkling-2-mini-pi-adapted-mlx-4": {
         "reserveTokens": 35072
+      },
+      "lmstudio/inkling-2-mini-pi-adapted-layerfit-mlx": {
+        "reserveTokens": 35072
       }
     }
   },
   "defaultProvider": "lmstudio",
-  "defaultModel": "inkling-2-mini-pi-adapted-mlx-4",
+  "defaultModel": "inkling-2-mini-pi-adapted-layerfit-mlx",
   "packages": [
     "npm:pi-web-access",
     "npm:pi-advisor-flow",
