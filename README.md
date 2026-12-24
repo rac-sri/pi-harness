@@ -237,7 +237,7 @@ When the last checkpoint passes, the goal is marked `done` and the next `/plan p
 |---|---|
 | Ctrl+O | Expands every tool result in the chat |
 | Ctrl+Alt+A or `/agents` | A full-screen list of this session's subagent runs; live ones update in place. Enter opens a run's whole transcript: task, thinking, assistant text, every tool call with its output, the final report. While a run is live, the transcript follows its newest output until you scroll up. |
-| `/diff [RANGE \| --worktree] [-- PATH...]` | A full-screen diff. With no range it shows uncommitted changes, or the last commit if there are none. The file list has `+/−` and changed line ranges; Enter shows a file's coloured diff with old and new line numbers. |
+| `/diff [RANGE \| --worktree] [-- PATH...]` | A full-screen diff. With no range it shows what executors changed since you last reviewed (the same list each executor result ends with, under *Changes for review*), else uncommitted changes, else the last commit. Closing it marks those changes reviewed. The file list has `+/−` and changed line ranges; Enter shows a file's coloured diff with old and new line numbers. |
 | `node agent/scripts/review-diff.mjs [--html] …` | The same summary in a normal shell, and with `--html` a self-contained diff page in `/tmp/pi-review/` |
 | `node agent/scripts/dispatch-stats.mjs [--since DATE]` | Per role and model: runs, successes, turn and peak-context percentiles, tool calls per success, re-edits, early stops (stuck, max turns, deadline, …) |
 | `node agent/scripts/guard-replay.mjs [--accept]` | Every tool call in saved sessions replayed through today's guards; reports calls whose verdict changed. `--accept` records reviewed changes so later runs show only new ones. |
@@ -376,12 +376,12 @@ done
 |---|---|
 | `harness.test.mjs` | Command policy, path guards, mode gates, zero-tool dispatch, sandbox policy, plan storage, extension loading |
 | `modes-check.mjs` | Mode switching, tool gates, prompt-section stability, keybindings |
-| `verification-check.mjs` | Evidence freshness, failure evidence, evidence reuse on unchanged files, scoped checkpoint commits, writer lock, role/model runtime limits, concise result rendering |
-| `subagent-progress-check.mjs` | Live streaming and rendering, tok/s, deadlines, token/turn budgets, completion rejection, a stuck child ended as `STUCK`, dispatch metrics and stop classification |
+| `verification-check.mjs` | Evidence freshness, failure evidence, evidence reuse on unchanged files, scoped checkpoint commits, plan checklist ticking, writer lock, role/model runtime limits, concise result rendering |
+| `subagent-progress-check.mjs` | Live streaming and rendering, tok/s, deadlines, token/turn budgets, completion rejection, the unreviewed diff on executor results, a stuck child ended as `STUCK`, dispatch metrics and stop classification |
 | `hashline-check.mjs` | Tagged read/edit: stale and ambiguous edits rejected, shift recovery, served-line checks, line endings, tool wrapper on real files, syntax notes on broken edits and writes |
 | `implement-picker-check.mjs` | Goal discovery by repo path across projects, next-goal ordering with one slot per mission first, header-based columns and free-text statuses, input rewrite, pass-through of normal requests |
 | `subagent-viewer-check.mjs` | Transcript contents (tool output included), live runs, list/transcript navigation and height limits |
-| `diff-viewer-check.mjs` | Worktree diffs with untracked files only under given paths, secret files excluded, line ranges, viewer navigation |
+| `diff-viewer-check.mjs` | Worktree diffs with untracked files only under given paths, secret files excluded, line ranges, viewer navigation, unreviewed-change tracking across runs and worktrees |
 | `worktree-sandbox-check.mjs` | A sandboxed executor can commit from a git worktree; the main repo's config and hooks stay protected; the commit cherry-picks back |
 | `edit-mismatch-check.mjs` | A failed edit shows the right current line and other errors pass through |
 | `edit-approval-check.mjs` | Default prompts, denial/cancellation, session opt-out/reset, and executor approval before writing |

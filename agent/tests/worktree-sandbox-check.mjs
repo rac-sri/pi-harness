@@ -6,7 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { worktreeGitPaths } from "../extensions/sandbox/index.ts";
+import { root as agentRoot, jiti } from "./lib/loader.mjs";
+const { worktreeGitPaths } = await jiti.import(path.join(agentRoot, "extensions/sandbox/index.ts"));
 
 // Outside /tmp, which the sandbox always allows and would hide a missing permission.
 const root = fs.mkdtempSync(path.join(os.homedir(), ".pi-worktree-check-"));

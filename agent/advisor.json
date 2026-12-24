@@ -1,6 +1,6 @@
 {
   "executor": "opencode-go/deepseek-v4.1-flash",
-  "advisor": "opencode-go/deepseek-v4-pro",
+  "advisor": "opencode-go/deepseek-v4.1-flash",
   "advisorPlanGate": false,
   "advisorCompletionGate": false,
   "advisorFailureGate": true,

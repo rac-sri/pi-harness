@@ -1,14 +1,16 @@
 /**
  * In-pi diff viewer: a full-screen file list (+/− and changed line ranges), Enter for a file's
  * coloured diff with old/new line numbers. `/diff [RANGE | --worktree] [-- PATH...]` opens it
- * for the user; the `review_diff` tool lets the model open it at a checkpoint review.
+ * for the user; the `review_diff` tool lets the model open it at a checkpoint review. With no
+ * range both show the unreviewed changes executors made (see `unreviewedSource`), and closing
+ * the viewer marks them reviewed.
  */
 import { execFileSync } from "node:child_process";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { applyMotion, applySelection, createVimKeys, FULL_OVERLAY, type Motion } from "./lib/vim-keys.ts";
-import { diffText, formatRanges, parseDiff, repoPaths, sourceLabel, summary, type DiffFile, type DiffSource } from "./lib/review-diff.ts";
+import { diffText, formatRanges, markReviewed, parseDiff, repoPaths, sourceLabel, summary, unreviewedSource, type DiffFile, type DiffSource } from "./lib/review-diff.ts";
 
 type Theme = { fg: (color: any, text: string) => string; bold: (text: string) => string };
 
@@ -125,30 +127,37 @@ async function show(ctx: ExtensionContext, source: DiffSource) {
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("diff", {
-		description: "View a diff in pi: /diff [RANGE | --worktree] [-- PATH...] (default: uncommitted changes, else the last commit)",
+		description: "View a diff in pi: /diff [RANGE | --worktree] [-- PATH...] (default: unreviewed executor changes, else uncommitted changes, else the last commit)",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI || ctx.mode !== "tui") return;
-			try { const repo = repoRoot(ctx.cwd); await show(ctx, parseDiffArgs(args, repo, ctx.cwd)); }
+			try {
+				const repo = repoRoot(ctx.cwd);
+				const unreviewed = args.trim() ? undefined : unreviewedSource(repo);
+				await show(ctx, unreviewed ?? parseDiffArgs(args, repo, ctx.cwd));
+				if (unreviewed) markReviewed(repo);
+			}
 			catch (error) { ctx.ui.notify(`diff: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`, "error"); }
 		},
 	});
 	pi.registerTool({
 		name: "review_diff",
 		label: "Review diff",
-		description: "Open a full-screen diff viewer for the user (file list with +/− and changed line ranges, then each file's coloured diff) and wait until they close it. Returns the per-file summary. Use when the user wants to review changes inside pi.",
+		description: "Open a full-screen diff viewer for the user (file list with +/− and changed line ranges, then each file's coloured diff) and wait until they close it. Returns the per-file summary. Use when the user wants to review changes inside pi. Without range or worktree it shows every change executors made since the user last reviewed (the checkpoint's or task's full diff).",
 		parameters: Type.Object({
 			repo: Type.Optional(Type.String({ description: "Repository path; default: the current repository" })),
-			range: Type.Optional(Type.String({ description: "git diff range, e.g. abc123^..def456" })),
+			range: Type.Optional(Type.String({ description: "git diff range, e.g. abc123^..def456; omit for the unreviewed executor changes" })),
 			worktree: Type.Optional(Type.Boolean({ description: "Review uncommitted changes against HEAD instead of a range" })),
 			paths: Type.Optional(Type.Array(Type.String(), { description: "Limit to these paths (relative to cwd); in worktree mode untracked files are included only under them" })),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const repo = repoRoot(params.repo ?? ctx.cwd);
-			const source: DiffSource = { repo, range: params.range, worktree: params.worktree, paths: repoPaths(repo, ctx.cwd, params.paths ?? []) };
+			const unreviewed = params.range || params.worktree || params.paths?.length ? undefined : unreviewedSource(repo);
+			const source: DiffSource = unreviewed ?? { repo, range: params.range, worktree: params.worktree, paths: repoPaths(repo, ctx.cwd, params.paths ?? []) };
 			if (!ctx.hasUI || ctx.mode !== "tui") {
 				return { content: [{ type: "text", text: `No interactive UI. Summary:\n${summary(parseDiff(diffText(source, 0)), source)}` }], details: {} };
 			}
 			const files = await show(ctx, source);
+			if (unreviewed) markReviewed(repo);
 			return { content: [{ type: "text", text: `User closed the diff viewer.\n${summary(files, source)}` }], details: {} };
 		},
 	});

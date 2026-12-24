@@ -42,6 +42,7 @@ import { FILE_MUTATING_TOOLS } from "../lib/tools.ts";
 import { createStreakTracker } from "../lib/stuck.ts";
 import { appendDispatchRecord, createDispatchMetrics, PROVIDER_UNAVAILABLE, stopKind } from "../lib/dispatch-metrics.ts";
 import { tildePath as shortenPath } from "../lib/paths.ts";
+import { noteRunStart, unreviewedSummary } from "../lib/review-diff.ts";
 
 /** Roles dispatched read-only: no writer lock, and guards restrict bash and harness_check. */
 const READ_ONLY_ROLES = new Set(["scout", "reviewer"]);
@@ -186,6 +187,8 @@ interface SingleResult {
 	liveThinking?: string;
 	liveTool?: { name: string; args: Record<string, unknown> };
 	liveToolOutput?: string;
+	/** Executors: per-file summary of the changes the user has not reviewed yet, this run's included. */
+	review?: string;
 }
 
 interface SubagentDetails {
@@ -433,6 +436,7 @@ export async function runSingleAgent(
 			scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-scratch-${agent.name}-`));
 		}
 		const effectiveCwd = scratchDir ?? cwd ?? defaultCwd;
+		if (agent.name === "executor") noteRunStart(effectiveCwd);
 
 		const exitCode = await new Promise<number>((resolve) => {
 			const invocation = getPiInvocation(args);
@@ -642,6 +646,7 @@ export async function runSingleAgent(
 
 		currentResult.exitCode = exitCode;
 		currentResult.phase = isFailedResult(currentResult) ? "failed" : "completed";
+		if (agent.name === "executor") currentResult.review = unreviewedSummary(effectiveCwd);
 		currentResult.liveTool = undefined;
 		emitUpdate(true);
 		if (wasAborted) throw new Error("Subagent was aborted");
@@ -696,6 +701,18 @@ const SubagentParams = Type.Object({
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 });
+
+/**
+ * Appends the unreviewed changes to what the parent sees, so every checkpoint and final result
+ * carries the diff to show the user, whether or not the parent remembers to run the review script.
+ */
+/** The newest review in a chain: it is cumulative, so it covers the earlier steps. */
+const newestReviewed = (results: SingleResult[]) => [...results].reverse().find(r => r.review);
+
+function withReview(text: string, review: string | undefined): string {
+	if (!review) return text;
+	return `${text}\n\n## Changes for review\n\`\`\`\n${review}\n\`\`\`\nShow this block to the user verbatim when you report or stop for review. \`review_diff\` with no range opens exactly these changes in pi (and marks them reviewed); the user can also type /diff.`;
+}
 
 export default function (pi: ExtensionAPI) {
 	let selectEdit: Parameters<typeof createEditApproval>[0] = async () => undefined;
@@ -834,7 +851,7 @@ export default function (pi: ExtensionAPI) {
 					if (isError) {
 						const errorMsg = getResultOutput(result);
 						return {
-							content: [{ type: "text", text: truncateOutput(`Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`) }],
+							content: [{ type: "text", text: withReview(truncateOutput(`Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`), newestReviewed(results)?.review) }],
 							details: makeDetails("chain")(results),
 							isError: true,
 						};
@@ -842,7 +859,7 @@ export default function (pi: ExtensionAPI) {
 					previousOutput = getFinalOutput(result.messages);
 				}
 				return {
-					content: [{ type: "text", text: truncateOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)") }],
+					content: [{ type: "text", text: withReview(truncateOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)"), newestReviewed(results)?.review) }],
 					details: makeDetails("chain")(results),
 				};
 			}
@@ -919,7 +936,7 @@ export default function (pi: ExtensionAPI) {
 					const status = isFailedResult(r)
 						? `failed${r.stopReason && r.stopReason !== "end" ? ` (${r.stopReason})` : ""}`
 						: "completed";
-					return `### [${r.agent}] ${status}\n\n${output}`;
+					return withReview(`### [${r.agent}] ${status}\n\n${output}`, r.review);
 				});
 				return {
 					content: [
@@ -951,13 +968,13 @@ export default function (pi: ExtensionAPI) {
 			if (isError) {
 				const errorMsg = getResultOutput(result);
 				return {
-					content: [{ type: "text", text: truncateOutput(`Agent ${result.stopReason || "failed"}: ${errorMsg}`) }],
+					content: [{ type: "text", text: withReview(truncateOutput(`Agent ${result.stopReason || "failed"}: ${errorMsg}`), result.review) }],
 					details: makeDetails("single")([result]),
 					isError: true,
 				};
 			}
 			return {
-				content: [{ type: "text", text: truncateOutput(getFinalOutput(result.messages) || "(no output)") }],
+				content: [{ type: "text", text: withReview(truncateOutput(getFinalOutput(result.messages) || "(no output)"), result.review) }],
 				details: makeDetails("single")([result]),
 			};
 		},
@@ -1046,6 +1063,14 @@ export default function (pi: ExtensionAPI) {
 			};
 
 
+			// Shown in every view, collapsed included: the user sees what to review even if the parent skips it.
+			const reviewBlock = (r: SingleResult) => r.review ? `${theme.fg("muted", "─── Changes for review · /diff to open ───")}\n${theme.fg("toolOutput", r.review)}` : "";
+			const addReview = (container: Container, r: SingleResult) => {
+				if (!r.review) return;
+				container.addChild(new Spacer(1));
+				container.addChild(new Text(reviewBlock(r), 0, 0));
+			};
+
 			const renderDisplayItems = (items: DisplayItem[], limit?: number) => {
 				const toShow = limit ? items.slice(-limit) : items;
 				const skipped = limit && items.length > limit ? items.length - limit : 0;
@@ -1091,6 +1116,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 					}
+					addReview(container, r);
 					const usageStr = formatUsageStats(r.usage, r.model);
 					if (usageStr) {
 						container.addChild(new Spacer(1));
@@ -1107,6 +1133,7 @@ export default function (pi: ExtensionAPI) {
 					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
 					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand · Ctrl+Alt+A full transcripts)")}`;
 				}
+				if (r.review) text += `\n\n${reviewBlock(r)}`;
 				const usageStr = formatUsageStats(r.usage, r.model);
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 				return new Text(text, 0, 0);
@@ -1135,6 +1162,9 @@ export default function (pi: ExtensionAPI) {
 				const title = `${icon} ${theme.fg("toolTitle", theme.bold(chain ? "chain " : "parallel "))}${theme.fg("accent", `${successCount}/${results.length} ${chain ? "steps" : "tasks"}`)}`;
 				const heading = (r: SingleResult) => `${theme.fg("muted", chain ? `─── Step ${r.step}: ` : "─── ")}${theme.fg("accent", r.agent)} ${ok(r) ? theme.fg("success", "✓") : theme.fg("error", "✗")}`;
 				const total = formatUsageStats(aggregateUsage(results));
+				// Reviews are cumulative per repository, so a chain shows only its newest; parallel tasks run in separate worktrees.
+				const newestReview = newestReviewed(results);
+				const showsReview = (r: SingleResult) => !chain || r === newestReview;
 
 				if (expanded) {
 					const container = new Container();
@@ -1150,6 +1180,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Spacer(1));
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
+						if (showsReview(r)) addReview(container, r);
 						const usage = formatUsageStats(r.usage, r.model);
 						if (usage) container.addChild(new Text(theme.fg("dim", usage), 0, 0));
 					}
@@ -1164,6 +1195,7 @@ export default function (pi: ExtensionAPI) {
 				for (const r of results) {
 					const displayItems = getDisplayItems(r.messages);
 					text += `\n\n${heading(r)}\n${displayItems.length ? renderDisplayItems(displayItems, 5) : theme.fg("muted", "(no output)")}`;
+					if (r.review && showsReview(r)) text += `\n${reviewBlock(r)}`;
 				}
 				if (total) text += `\n\n${theme.fg("dim", `Total: ${total}`)}`;
 				text += `\n${theme.fg("muted", "(Ctrl+O to expand · Ctrl+Alt+A full transcripts)")}`;

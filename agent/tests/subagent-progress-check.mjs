@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { root, jiti } from "./lib/loader.mjs";
 
 // Every tool that must invalidate a recorded completion: file edits plus the debugger.
@@ -31,7 +32,9 @@ if (process.argv.includes("--mode")) {
     emit({ type: "message_update", assistantMessageEvent: { type: "text_delta" }, message: { role: "assistant", content: [{ type: "thinking", thinking: "Checking recovery invariant" }, { type: "text", text: "Live response" }] } });
     emit({ type: "tool_execution_start", toolName: "read", args: { path: "src/state.ts" } });
     emit({ type: "tool_execution_end", toolName: "read", args: {}, isError: false });
-    if (["EVIDENCE", "MULTI", "STALE", ...INVALIDATING].includes(task)) {
+    // An executor that changes the checkout: the dispatcher must attach the unreviewed diff.
+    if (task === "REVIEW") fs.writeFileSync(path.join(process.cwd(), "review.rs"), "fn reviewed() {}\n");
+    if (["EVIDENCE", "MULTI", "STALE", "REVIEW", ...INVALIDATING].includes(task)) {
       for (const action of ["define", "complete"]) harness(action, "C1", action === "complete" ? "verified" : "pending");
     }
     if (task.startsWith("PLAN")) {
@@ -120,6 +123,16 @@ if (process.argv.includes("--mode")) {
     for (const task of INVALIDATING) {
       const changed = await subagent.runSingleAgent(fixture, {}, [executor], "executor", task, undefined, undefined, undefined, undefined, details);
       assert.match(changed.errorMessage, /completion rejected/); checks++;
+    }
+    {
+      const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-")));
+      const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+      git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t"); git("commit", "-q", "--allow-empty", "-m", "base");
+      const reviewed = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "REVIEW", repo, undefined, undefined, undefined, details);
+      assert.match(reviewed.review ?? "", /review\.rs  \+1 −0  L1/, "executor result carries the unreviewed diff"); checks++;
+      const shown = tool.renderResult({ content: [], details: details([reviewed]) }, { expanded: false, isPartial: false }, { fg: (_c, t) => t, bold: t => t }, {}).render(120).join("\n");
+      assert.match(shown, /Changes for review · \/diff to open[\s\S]*review\.rs/, "collapsed result shows the diff summary"); checks++;
+      fs.rmSync(repo, { recursive: true, force: true });
     }
     const stuck = await subagent.runSingleAgent(fixture, {}, [agent], "test", "STUCK", undefined, undefined, undefined, undefined, details);
     assert.equal(stuck.stopReason, "error"); assert.match(stuck.errorMessage, /STUCK: 8 identical failing bash calls/); checks++;
