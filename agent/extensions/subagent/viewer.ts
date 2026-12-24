@@ -1,7 +1,7 @@
 /**
  * Subagent viewer: a full-screen list of this session's subagent runs (live ones update in
  * place). Enter opens one run's whole transcript: task, assistant text, thinking, every tool
- * call with its output, and the final report. Opened with Ctrl+Shift+A or /agents.
+ * call with its output, and the final report. Opened with Ctrl+Alt+A or /agents.
  */
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { applyMotion, applySelection, createVimKeys, type Motion } from "../lib/vim-keys.ts";

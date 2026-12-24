@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { root, jiti } from "./lib/loader.mjs";
 
 // Every tool that must invalidate a recorded completion: file edits plus the debugger.
@@ -13,7 +14,7 @@ if (process.argv.includes("--mode")) {
   const emit = value => console.log(JSON.stringify(value));
   // Real pi events: args only on tool_execution_start; the end event has toolCallId but no args.
   let callId = 0;
-  const harness = (action, run, phase) => { const toolCallId = `h${++callId}`; emit({ type: "tool_execution_start", toolCallId, toolName: "harness_check", args: { action, run } }); emit({ type: "tool_execution_end", toolCallId, toolName: "harness_check", result: { details: { phase } }, isError: false }); };
+  const harness = (action, run, phase, extra = {}) => { const toolCallId = `h${++callId}`; emit({ type: "tool_execution_start", toolCallId, toolName: "harness_check", args: { action, run, ...extra } }); emit({ type: "tool_execution_end", toolCallId, toolName: "harness_check", result: { details: { phase } }, isError: false }); };
   if (task === "WAIT") { setInterval(() => {}, 1000); }
   else if (task === "STUCK") {
     // The same failing call over and over, then hang: only stuck detection can end it before the deadline.
@@ -27,11 +28,18 @@ if (process.argv.includes("--mode")) {
     emit({ type: "message_start", message: { role: "assistant" } });
     emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta" }, message: { role: "assistant", content: [{ type: "thinking", thinking: "Checking recovery invariant" }] } });
     await new Promise(resolve => setTimeout(resolve, 30));
-    emit({ type: "message_update", assistantMessageEvent: { type: "text_delta" }, message: { role: "assistant", content: [{ type: "text", text: "Live response" }] } });
+    // Real pi updates carry the whole message so far, so the text update still holds the thinking part.
+    emit({ type: "message_update", assistantMessageEvent: { type: "text_delta" }, message: { role: "assistant", content: [{ type: "thinking", thinking: "Checking recovery invariant" }, { type: "text", text: "Live response" }] } });
     emit({ type: "tool_execution_start", toolName: "read", args: { path: "src/state.ts" } });
     emit({ type: "tool_execution_end", toolName: "read", args: {}, isError: false });
-    if (["EVIDENCE", "MULTI", "STALE", ...INVALIDATING].includes(task)) {
+    // An executor that changes the checkout: the dispatcher must attach the unreviewed diff.
+    if (task === "REVIEW") fs.writeFileSync(path.join(process.cwd(), "review.rs"), "fn reviewed() {}\n");
+    if (["EVIDENCE", "MULTI", "STALE", "REVIEW", ...INVALIDATING].includes(task)) {
       for (const action of ["define", "complete"]) harness(action, "C1", action === "complete" ? "verified" : "pending");
+    }
+    if (task.startsWith("PLAN")) {
+      harness("define", "C1", "pending");
+      harness("complete", "C1", "verified", task === "PLAN_TICKED\n## Plan File\n/tmp/goal.md" ? { plan: "/tmp/goal.md", tick: ["T1"] } : {});
     }
     if (task === "MULTI") {
       harness("define", "C2", "pending");
@@ -67,6 +75,11 @@ if (process.argv.includes("--mode")) {
     }
     const rejectedFetch = { ...failedResult, errorMessage: "Executor completion rejected: missing evidence.", messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Public-document fetch returned HTTP 403" }] }] };
     assert.doesNotMatch(subagent.getResultOutput(rejectedFetch), /PROVIDER UNAVAILABLE/); checks++;
+    // Single and chain results are capped like parallel ones, on UTF-8 bytes, so a long report can't flood the main context.
+    assert.equal(subagent.truncateOutput("short"), "short"); checks++;
+    const capped = subagent.truncateOutput("é".repeat(40 * 1024));
+    assert.match(capped, /\[Output truncated: 30720 bytes omitted\. Full output preserved in tool details\.\]$/); checks++;
+    assert.ok(Buffer.byteLength(capped.split("\n\n[Output truncated")[0], "utf8") <= 50 * 1024); checks++;
     config({ updateIntervalMs: 1 });
     const updates = [];
     const result = await subagent.runSingleAgent(fixture, {}, [agent], "test", "STREAM", undefined, undefined, undefined, partial => {
@@ -101,9 +114,25 @@ if (process.argv.includes("--mode")) {
     assert.equal(multi.stopReason, "stop"); checks++;
     const stale = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "STALE", undefined, undefined, undefined, undefined, details);
     assert.match(stale.errorMessage, /completion rejected/); checks++;
+    const untickedPlan = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "PLAN_UNTICKED\n## Plan File\n/tmp/goal.md", undefined, undefined, undefined, undefined, details);
+    assert.match(untickedPlan.errorMessage, /completion rejected: the task has a ## Plan File/); checks++;
+    const tickedPlan = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "PLAN_TICKED\n## Plan File\n/tmp/goal.md", undefined, undefined, undefined, undefined, details);
+    assert.equal(tickedPlan.stopReason, "stop"); checks++;
+    const readOnlyGoal = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "PLAN_PARALLEL\n## Goal (read-only)\n/tmp/goal.md", undefined, undefined, undefined, undefined, details);
+    assert.equal(readOnlyGoal.stopReason, "stop"); checks++;
     for (const task of INVALIDATING) {
       const changed = await subagent.runSingleAgent(fixture, {}, [executor], "executor", task, undefined, undefined, undefined, undefined, details);
       assert.match(changed.errorMessage, /completion rejected/); checks++;
+    }
+    {
+      const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-")));
+      const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+      git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t"); git("commit", "-q", "--allow-empty", "-m", "base");
+      const reviewed = await subagent.runSingleAgent(fixture, {}, [executor], "executor", "REVIEW", repo, undefined, undefined, undefined, details);
+      assert.match(reviewed.review ?? "", /review\.rs  \+1 −0  L1/, "executor result carries the unreviewed diff"); checks++;
+      const shown = tool.renderResult({ content: [], details: details([reviewed]) }, { expanded: false, isPartial: false }, { fg: (_c, t) => t, bold: t => t }, {}).render(120).join("\n");
+      assert.match(shown, /Changes for review · \/diff to open[\s\S]*review\.rs/, "collapsed result shows the diff summary"); checks++;
+      fs.rmSync(repo, { recursive: true, force: true });
     }
     const stuck = await subagent.runSingleAgent(fixture, {}, [agent], "test", "STUCK", undefined, undefined, undefined, undefined, details);
     assert.equal(stuck.stopReason, "error"); assert.match(stuck.errorMessage, /STUCK: 8 identical failing bash calls/); checks++;

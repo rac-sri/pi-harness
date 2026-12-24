@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import register, { nearestLines } from "../extensions/edit-mismatch.ts";
+import { root, jiti } from "./lib/loader.mjs";
+const { default: register, nearestLines } = await jiti.import(path.join(root, "extensions/edit-mismatch.ts"));
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edit-mismatch-"));
 const file = path.join(dir, "goal.md");

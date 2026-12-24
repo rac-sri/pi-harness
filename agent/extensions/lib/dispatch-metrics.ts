@@ -12,6 +12,9 @@ import { FILE_MUTATING_TOOLS } from "./tools.ts";
 
 export type StopKind = "stuck" | "max-turns" | "max-output" | "deadline" | "completion-rejected" | "provider" | "error";
 
+/** Provider-side failures (auth, billing, quota, rate limit). Match only structured model errors, never task/tool output. */
+export const PROVIDER_UNAVAILABLE = /\b(?:429|402|401|403)\b|usage limit|insufficient (?:account )?funds|quota|rate limit/i;
+
 /** Why a dispatch ended early, from its error message; undefined when it didn't. */
 export function stopKind(errorMessage?: string): StopKind | undefined {
 	if (!errorMessage) return undefined;
@@ -20,7 +23,7 @@ export function stopKind(errorMessage?: string): StopKind | undefined {
 	if (/reached \d+ output tokens/.test(errorMessage)) return "max-output";
 	if (/deadline/.test(errorMessage)) return "deadline";
 	if (/completion rejected/.test(errorMessage)) return "completion-rejected";
-	if (/\b(429|402|401|403)\b|quota|usage limit|rate limit/i.test(errorMessage)) return "provider";
+	if (PROVIDER_UNAVAILABLE.test(errorMessage)) return "provider";
 	return "error";
 }
 

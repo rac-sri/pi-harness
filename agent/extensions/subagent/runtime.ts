@@ -10,6 +10,10 @@ export interface RuntimeConfig {
 	thinking: Record<string, string>;
 }
 
+/** Valid thinking levels, and the `:level` suffix a model id may carry. */
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+export const THINKING_SUFFIX = new RegExp(`:(${THINKING_LEVELS.join("|")})$`);
+
 const LIMITS = ["timeoutSeconds", "maxTurns", "maxOutputTokens"] as const;
 type Limits = Partial<Pick<RuntimeConfig, typeof LIMITS[number]>>;
 
@@ -36,15 +40,15 @@ export function loadRuntimeConfig(file = path.join(getAgentDir(), "agents", "run
 			}
 		}
 	}
-	const model = scope.model?.replace(/:(off|minimal|low|medium|high|xhigh)$/, "");
+	const model = scope.model?.replace(THINKING_SUFFIX, "");
 	const roleLimits: Limits = (scope.role && raw.roles?.[scope.role]) || {};
 	const modelLimits: Limits = (model && raw.models?.[model]) || {};
 	const { roles: _roles, models: _models, ...globals } = raw;
 	const result = { ...defaults, ...globals, ...roleLimits, ...modelLimits, thinking: { ...defaults.thinking, ...raw.thinking } };
-	for (const key of ["timeoutSeconds", "maxTurns", "maxOutputTokens", "updateIntervalMs"] as const) {
+	for (const key of [...LIMITS, "updateIntervalMs"] as const) {
 		if (!Number.isSafeInteger(result[key]) || result[key] <= 0) throw new Error(`Invalid ${key} in ${file}`);
 	}
 	if (raw.thinking !== undefined && (!raw.thinking || typeof raw.thinking !== "object" || Array.isArray(raw.thinking))) throw new Error(`Invalid thinking in ${file}`);
-	for (const level of Object.values(result.thinking)) if (!["off", "minimal", "low", "medium", "high", "xhigh"].includes(level as string)) throw new Error(`Invalid thinking level in ${file}`);
+	for (const level of Object.values(result.thinking)) if (!(THINKING_LEVELS as readonly string[]).includes(level as string)) throw new Error(`Invalid thinking level in ${file}`);
 	return result;
 }

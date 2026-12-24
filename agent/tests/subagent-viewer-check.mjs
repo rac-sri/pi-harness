@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { createViewer, transcript } from "../extensions/subagent/viewer.ts";
+import path from "node:path";
+import { root, jiti } from "./lib/loader.mjs";
+const { createViewer, transcript } = await jiti.import(path.join(root, "extensions/subagent/viewer.ts"));
 
 const theme = { fg: (_color, text) => text, bold: text => text };
 const formatCall = (name, args) => `${name} ${JSON.stringify(args)}`;

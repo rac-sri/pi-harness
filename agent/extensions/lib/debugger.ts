@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { Type } from "typebox";
 import { createBashTool, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { canonicalPath, pathDenied } from "../creds-guard.ts";
+import { shellQuote } from "./read-only.ts";
 
-const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
 const lldbQuote = (value: string) => '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 
 export interface DebugInput {

@@ -29,9 +29,9 @@ export interface AgentDiscoveryResult {
  * Single per-agent model config: ~/.pi/agent/agents/models.json
  *
  * {
- *   "default": "opencode-go/glm-5.3",
- *   "planner": "opencode-go/glm-5.3:high",
- *   "executor": "opencode-go/deepseek-v4-pro",
+ *   "default": "provider/model",
+ *   "planner": "provider/model:high",
+ *   "executor": "provider/other-model",
  *   "discuss": null
  * }
  *
@@ -98,7 +98,6 @@ type AgentFrontmatter = {
 export function parseToolList(value: unknown): string[] | undefined {
 	// Explicit "no tools at all": `tools: []` or `tools: none`.
 	// Distinguished from omitting `tools:` (inherit default tools).
-	if (Array.isArray(value) && value.length === 0) return [];
 	if (typeof value === "string" && /^\s*none\s*$/i.test(value)) return [];
 	if (Array.isArray(value) && value.some(t => typeof t !== "string" || !t.trim())) return [];
 	const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
@@ -178,21 +177,15 @@ function findNearestProjectAgentsDir(cwd: string): string | null {
 }
 
 export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
-	const userDir = path.join(getAgentDir(), "agents");const projectAgentsDir = findNearestProjectAgentsDir(cwd);
+	const userDir = path.join(getAgentDir(), "agents");
+	const projectAgentsDir = findNearestProjectAgentsDir(cwd);
 
 	const userAgents = scope === "project" ? [] : loadAgentsFromDir(userDir, "user");
 	const projectAgents = scope === "user" || !projectAgentsDir ? [] : loadAgentsFromDir(projectAgentsDir, "project");
 
+	// Each list is already empty when its scope is excluded; project agents override user agents.
 	const agentMap = new Map<string, AgentConfig>();
-
-	if (scope === "both") {
-		for (const agent of userAgents) agentMap.set(agent.name, agent);
-		for (const agent of projectAgents) agentMap.set(agent.name, agent);
-	} else if (scope === "user") {
-		for (const agent of userAgents) agentMap.set(agent.name, agent);
-	} else {
-		for (const agent of projectAgents) agentMap.set(agent.name, agent);
-	}
+	for (const agent of [...userAgents, ...projectAgents]) agentMap.set(agent.name, agent);
 
 	const resolved = Array.from(agentMap.values());
 

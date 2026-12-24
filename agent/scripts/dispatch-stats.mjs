@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readJsonl } from "../tests/lib/jsonl.mjs";
 
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const arg = name => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined;
@@ -41,7 +42,7 @@ export function summarise(records) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!fs.existsSync(file)) { console.log(`No dispatch metrics yet (${file}).`); process.exit(0); }
-  const records = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
+  const records = readJsonl(file)
     .filter(r => !since || r.at >= since);
   const rows = summarise(records);
   if (!rows.length) { console.log("No dispatches in range."); process.exit(0); }

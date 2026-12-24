@@ -15,7 +15,7 @@
  * disk for the next load. It only ever touches the two known files inside the plugin package, and a
  * failure here never breaks the session.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
@@ -25,7 +25,7 @@ const MARKER = "sessionId: resolved.sessionId";
 export default function (pi: ExtensionAPI) {
 	let notice: { text: string; kind: "info" | "warning" } | undefined;
 	try {
-		const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(process.env.HOME ?? "", ".pi", "agent");
+		const agentDir = getAgentDir();
 		const pkg = path.join(agentDir, "npm/node_modules/pi-advisor-flow");
 		const bundle = path.join(pkg, "dist/index.js");
 		const script = path.join(agentDir, "patches/advisor-session-header.mjs");

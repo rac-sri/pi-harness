@@ -6,6 +6,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isReadOnlyCommand, READ_ONLY_HINT } from "./lib/read-only.ts";
 import { FILE_MUTATING_TOOLS } from "./lib/tools.ts";
+import { expandHome } from "./lib/paths.ts";
 
 export const VAULT_ROOT = "/Users/rachitsrivastava/Library/CloudStorage/ProtonDrive-privacyprophetHQ@proton.me-folder/Obs";
 const FILE_TOOLS = new Set(["read", "write", "edit", "hashline_edit", "grep", "find", "ls", "lens_diagnostics", "symbol_search", "ast_grep_search", "ast_grep_replace", "ast_grep_outline", "module_report", "read_symbol", "read_enclosing", "project_report", "effective_config", "lsp_navigation"]);
@@ -22,8 +23,7 @@ export function canonicalPath(value: string, cwd: string): string {
 	// tools strip one leading "@" and map Unicode spaces before resolving, so the
 	// guard must match the path the tool will actually open.
 	const normalized = value.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
-	const expanded = normalized === "~" ? os.homedir() : normalized.startsWith("~/") ? path.join(os.homedir(), normalized.slice(2)) : normalized;
-	let existing = path.resolve(cwd, expanded);
+	let existing = path.resolve(cwd, expandHome(normalized));
 	const suffix: string[] = [];
 	while (true) {
 		try { return path.join(realpathSync(existing), ...suffix); }
@@ -37,17 +37,23 @@ export function canonicalPath(value: string, cwd: string): string {
 	}
 }
 
-export function pathDenied(value: string, cwd: string, recursive = false): string | undefined {
-	const target = canonicalPath(value, cwd);
+/** Resolve the vault and secret roots once; the returned checker is for many paths under one cwd. */
+export function denyChecker(cwd: string): (value: string, recursive?: boolean) => string | undefined {
 	const vault = canonicalPath(VAULT_ROOT, cwd);
+	const agents = path.join(vault, "Agents");
 	const sessionInVault = within(canonicalPath(cwd, cwd), vault);
-	if (!sessionInVault && within(target, vault) && !within(target, path.join(vault, "Agents"))) return "vault outside Agents/";
-	if (!sessionInVault && recursive && within(vault, target) && !within(target, path.join(vault, "Agents"))) return "recursive access includes the private vault";
-	for (const secret of SECRET_PATHS) {
-		const resolvedSecret = canonicalPath(secret, cwd);
-		if (within(target, resolvedSecret) || (recursive && within(resolvedSecret, target))) return "credential surface";
-	}
-	if (target.split(path.sep).some(p => /^\.env(?:$|\.)/.test(p) && !/^\.env\.(example|sample|template|dist)(?:\.|$)/.test(p))) return ".env secrets";
+	const secrets = SECRET_PATHS.map(secret => canonicalPath(secret, cwd));
+	return (value, recursive = false) => {
+		const target = canonicalPath(value, cwd);
+		if (!sessionInVault && within(target, vault) && !within(target, agents)) return "vault outside Agents/";
+		if (!sessionInVault && recursive && within(vault, target) && !within(target, agents)) return "recursive access includes the private vault";
+		if (secrets.some(secret => within(target, secret) || (recursive && within(secret, target)))) return "credential surface";
+		if (target.split(path.sep).some(p => /^\.env(?:$|\.)/.test(p) && !/^\.env\.(example|sample|template|dist)(?:\.|$)/.test(p))) return ".env secrets";
+	};
+}
+
+export function pathDenied(value: string, cwd: string, recursive = false): string | undefined {
+	return denyChecker(cwd)(value, recursive);
 }
 
 export default function (pi: ExtensionAPI) {

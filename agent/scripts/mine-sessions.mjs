@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { root, jiti } from "../tests/lib/loader.mjs";
+import { readJsonl } from "../tests/lib/jsonl.mjs";
 
 const { secretIn } = await jiti.import(path.join(root, "extensions/lib/url-guard.ts"));
 const EDIT_TOOLS = new Set(["write", "edit", "hashline_edit", "ast_grep_replace"]);
@@ -73,7 +74,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const files = fs.existsSync(sessions) ? fs.readdirSync(sessions, { recursive: true }).filter(f => String(f).endsWith(".jsonl")).map(f => path.join(sessions, String(f))) : [];
   const found = [];
   for (const file of files) {
-    const entries = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+    const entries = readJsonl(file);
     for (const candidate of mineSession(entries)) found.push({ session: redact(path.relative(sessions, file)), ...candidate });
   }
   fs.mkdirSync(path.dirname(out), { recursive: true });
